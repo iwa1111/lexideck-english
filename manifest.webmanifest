@@ -1,0 +1,24 @@
+{
+  "name": "LexiDeck — 英語SRS・英文法・長文読解",
+  "short_name": "LexiDeck",
+  "description": "SM-2間隔反復・英文法16単元・実践4択ドリル・長文読解（全単語タップ辞書付き）を備えたオフライン対応英語学習アプリ",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F6F5F0",
+  "theme_color": "#0F766E",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
