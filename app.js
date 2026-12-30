@@ -39,8 +39,9 @@
     cardMap: new Map(), // id -> card
     dictMap: new Map(), // lowercase headword -> card (for reading tap lookup)
     state: {
-      cardStates: {},   // id -> { status, reps, interval, ease, due, lapses, step, starred }
-      dailyLogs: {},    // 'YYYY-MM-DD' -> { reviewed, again, hard, good, easy, newSeen, drills, readings }
+      cardStates: {},   // id -> { status, reps, interval, ease, due, lapses, step, starred, firstSeenAt, lastReviewedAt, totalStudyMs, totalReviews, graduatedAt, studyMsToGrad, elapsedMsToGrad, repsToGrad, retained7At, studyMsTo7d, elapsedMsTo7d, masteredAt, studyMsToMaster, elapsedMsToMaster, lapseDelays }
+      dailyLogs: {},    // 'YYYY-MM-DD' -> { reviewed, again, hard, good, easy, newSeen, drills, readings, studyMs }
+      reviewEvents: [], // [{ cid, dk, ts, r, dur, ps, ns, el, lp, hr, dow, hol }]
       drillStates: {},  // qid -> { answered, correct, attempts }
       readingStates: {},// rid -> { status, reps, interval, ease, due, bestScore, totalQ, answers:{} }
       customCards: [],  // array of compact cards
@@ -53,6 +54,11 @@
     // UI transient state
     tab: 'anki',
     study: null, // { deckId, queue: [], current: null, flipped: false, undoStack: [], doneInSession: 0, totalInitial: 0 }
+    timer: { startedAt: 0, accMs: 0, intervalId: null },
+    statsSub: 'overview', // overview | lab
+    labWordSort: 'studyTime', // studyTime | lapses | elapsed | recent
+    labWordLimit: 20,
+
     grammarSub: 'drill', // drill | ref
     grammarUnitFilter: 'all',
     grammarOnlyUnmastered: false,
@@ -93,7 +99,7 @@
   function getTodayLog() {
     const key = todayStr();
     if (!app.state.dailyLogs[key]) {
-      app.state.dailyLogs[key] = { reviewed: 0, again: 0, hard: 0, good: 0, easy: 0, newSeen: 0, drills: 0, readings: 0 };
+      app.state.dailyLogs[key] = { reviewed: 0, again: 0, hard: 0, good: 0, easy: 0, newSeen: 0, drills: 0, readings: 0, studyMs: 0 };
     }
     return app.state.dailyLogs[key];
   }
@@ -130,6 +136,106 @@
     if (days < 30) return `${Math.round(days)}日`;
     if (days < 365) return `${(days / 30).toFixed(1)}ヶ月`;
     return `${(days / 365).toFixed(1)}年`;
+  }
+
+  function formatStudyMs(ms) {
+    if (!ms || ms <= 0) return '0秒';
+    const sec = Math.round(ms / 1000);
+    if (sec < 60) return `${sec}秒`;
+    const mins = Math.floor(sec / 60);
+    const remSec = sec % 60;
+    if (mins < 60) return remSec > 0 ? `${mins}分${remSec}秒` : `${mins}分`;
+    const hrs = Math.floor(mins / 60);
+    const remMin = mins % 60;
+    return remMin > 0 ? `${hrs}時間${remMin}分` : `${hrs}時間`;
+  }
+
+  function formatDaysHours(ms) {
+    if (ms === null || ms === undefined || ms < 0) return '—';
+    const totalMins = Math.round(ms / MIN_MS);
+    if (totalMins < 60) return `${Math.max(1, totalMins)}分`;
+    const totalHrs = Math.floor(totalMins / 60);
+    const remMins = totalMins % 60;
+    if (totalHrs < 24) return remMins > 0 ? `${totalHrs}時間${remMins}分` : `${totalHrs}時間`;
+    const days = Math.floor(totalHrs / 24);
+    const remHrs = totalHrs % 24;
+    return `${days}日 ${remHrs}時間`;
+  }
+
+  // Japanese national holidays + weekend classifier (for weekday vs holiday memory analysis)
+  function isJapanesePublicHoliday(dateObj) {
+    const y = dateObj.getFullYear();
+    const m = dateObj.getMonth() + 1;
+    const d = dateObj.getDate();
+    const dow = dateObj.getDay();
+    const nthMon = (month, nth) => m === month && dow === 1 && Math.ceil(d / 7) === nth;
+    const vernal = Math.floor(20.8431 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+    const autumnal = Math.floor(23.2488 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+    const fixed = [
+      [1, 1], [2, 11], [2, 23], [3, vernal], [4, 29],
+      [5, 3], [5, 4], [5, 5], [8, 11], [9, autumnal], [11, 3], [11, 23]
+    ];
+    if (fixed.some(([fm, fd]) => fm === m && fd === d)) return true;
+    if (nthMon(1, 2) || nthMon(7, 3) || nthMon(9, 3) || nthMon(10, 2)) return true;
+    // Substitute holiday (Furikae Kyujitsu) when a fixed holiday falls on Sunday
+    if (dow === 1) {
+      const prev = new Date(dateObj.getTime() - DAY_MS);
+      const pm = prev.getMonth() + 1, pd = prev.getDate();
+      if (fixed.some(([fm, fd]) => fm === pm && fd === pd)) return true;
+    }
+    return false;
+  }
+
+  function isHolidayOrWeekend(dateObj) {
+    const dow = dateObj.getDay();
+    return dow === 0 || dow === 6 || isJapanesePublicHoliday(dateObj);
+  }
+
+  /* ======================== ACTIVE CARD STUDY TIMER ======================== */
+  function stopCardTimer() {
+    if (app.timer.intervalId) {
+      clearInterval(app.timer.intervalId);
+      app.timer.intervalId = null;
+    }
+    app.timer.startedAt = 0;
+    app.timer.accMs = 0;
+  }
+
+  function pauseCardTimer() {
+    if (app.timer.startedAt > 0) {
+      app.timer.accMs += Math.max(0, Date.now() - app.timer.startedAt);
+      app.timer.startedAt = 0;
+    }
+  }
+
+  function resumeCardTimer() {
+    if (app.tab === 'anki' && app.study && app.study.current && app.timer.startedAt === 0 && document.visibilityState === 'visible') {
+      app.timer.startedAt = Date.now();
+    }
+  }
+
+  function getElapsedCardMs() {
+    const live = app.timer.startedAt > 0 ? Math.max(0, Date.now() - app.timer.startedAt) : 0;
+    return Math.min(120000, Math.max(300, app.timer.accMs + live));
+  }
+
+  function updateLiveTimerUI() {
+    const el = $('#liveCardTimer');
+    if (!el || !app.study || !app.study.current) return;
+    const ms = app.timer.accMs + (app.timer.startedAt > 0 ? Math.max(0, Date.now() - app.timer.startedAt) : 0);
+    const sec = Math.min(120, Math.floor(ms / 1000));
+    const m = Math.floor(sec / 60);
+    const s = String(sec % 60).padStart(2, '0');
+    el.textContent = `⏱ ${m}:${s}`;
+  }
+
+  function resetCardTimer() {
+    stopCardTimer();
+    if (app.tab === 'anki' && app.study && app.study.current) {
+      app.timer.startedAt = Date.now();
+      app.timer.accMs = 0;
+      app.timer.intervalId = setInterval(updateLiveTimerUI, 1000);
+    }
   }
 
   /* ======================== STORAGE (IndexedDB + localStorage fallback) ======================== */
@@ -173,6 +279,7 @@
       app.state = {
         cardStates: loaded.cardStates || {},
         dailyLogs: loaded.dailyLogs || {},
+        reviewEvents: Array.isArray(loaded.reviewEvents) ? loaded.reviewEvents : [],
         drillStates: loaded.drillStates || {},
         readingStates: loaded.readingStates || {},
         customCards: loaded.customCards || [],
@@ -454,6 +561,7 @@
       if (newQ.length > 0) {
         const extra = newQ.slice(0, 10);
         app.study = { deckId, queue: extra.slice(1), current: extra[0], flipped: false, undoStack: [], doneInSession: 0, totalInitial: extra.length, extraMode: true };
+        resetCardTimer();
         showToast('本日の新規上限に達していたため、追加10枚モードで開始します');
         render();
         return;
@@ -472,16 +580,76 @@
       totalInitial: queue.length,
       extraMode: false
     };
+    resetCardTimer();
     render();
   }
 
   function rateCurrentCard(rating) {
     if (!app.study || !app.study.current) return;
+    const now = Date.now();
+    const nowDate = new Date(now);
+    const durMs = getElapsedCardMs();
     const card = app.study.current;
-    const prevState = app.state.cardStates[card.id] ? { ...app.state.cardStates[card.id] } : null;
+    const prevState = app.state.cardStates[card.id]
+      ? { ...app.state.cardStates[card.id], lapseDelays: [...(app.state.cardStates[card.id].lapseDelays || [])] }
+      : null;
     const curState = getCardState(card.id);
     const wasNew = !prevState || prevState.status === 'new';
+    const prevReviewedAt = curState.lastReviewedAt || null;
+    const elapsedMs = prevReviewedAt ? Math.max(0, now - prevReviewedAt) : null;
+
     const { nextState } = computeNextSM2(curState, rating);
+
+    // Per-card memory lifecycle tracking
+    nextState.firstSeenAt = curState.firstSeenAt || now;
+    nextState.lastReviewedAt = now;
+    nextState.totalStudyMs = (curState.totalStudyMs || 0) + durMs;
+    nextState.totalReviews = (curState.totalReviews || 0) + 1;
+    nextState.lapseDelays = [...(curState.lapseDelays || [])];
+
+    // Milestone 1: Initial graduation (interval >= 1 day, status === 'review')
+    if (nextState.status === 'review' && !nextState.graduatedAt) {
+      nextState.graduatedAt = now;
+      nextState.studyMsToGrad = nextState.totalStudyMs;
+      nextState.elapsedMsToGrad = Math.max(0, now - nextState.firstSeenAt);
+      nextState.repsToGrad = nextState.totalReviews;
+    }
+    // Milestone 2: Mid-term retention (7d+)
+    if (nextState.status === 'review' && nextState.interval >= 7 && !nextState.retained7At) {
+      nextState.retained7At = now;
+      nextState.studyMsTo7d = nextState.totalStudyMs;
+      nextState.elapsedMsTo7d = Math.max(0, now - nextState.firstSeenAt);
+    }
+    // Milestone 3: Long-term mastery (21d+)
+    if (nextState.status === 'review' && nextState.interval >= 21 && !nextState.masteredAt) {
+      nextState.masteredAt = now;
+      nextState.studyMsToMaster = nextState.totalStudyMs;
+      nextState.elapsedMsToMaster = Math.max(0, now - nextState.firstSeenAt);
+    }
+
+    // Forgetting (lapse) detection: previously learned/reviewed card rated "Again" (1)
+    const hadPriorMemory = (curState.status === 'review') || (curState.status === 'learning' && curState.step >= 1) || ((curState.reps || 0) > 0);
+    const isLapse = (rating === 1) && hadPriorMemory && (elapsedMs !== null && elapsedMs > 0);
+    if (isLapse) {
+      nextState.lapseDelays.push(elapsedMs);
+      if (nextState.lapseDelays.length > 25) nextState.lapseDelays.shift();
+    }
+
+    const eventObj = {
+      cid: card.id,
+      dk: card.deck,
+      ts: now,
+      r: rating,
+      dur: durMs,
+      ps: curState.status,
+      ns: nextState.status,
+      ivl: nextState.interval || 0,
+      el: elapsedMs,
+      lp: isLapse ? 1 : 0,
+      hr: nowDate.getHours(),
+      dow: nowDate.getDay(),
+      hol: isHolidayOrWeekend(nowDate) ? 1 : 0
+    };
 
     // Save undo snapshot
     app.study.undoStack.push({
@@ -489,14 +657,19 @@
       prevState,
       wasNew,
       rating,
+      durMs,
+      eventTs: now,
       prevQueue: [...app.study.queue]
     });
     if (app.study.undoStack.length > 20) app.study.undoStack.shift();
 
     app.state.cardStates[card.id] = nextState;
+    if (!Array.isArray(app.state.reviewEvents)) app.state.reviewEvents = [];
+    app.state.reviewEvents.push(eventObj);
 
     const log = getTodayLog();
     log.reviewed++;
+    log.studyMs = (log.studyMs || 0) + durMs;
     if (wasNew) log.newSeen = (log.newSeen || 0) + 1;
     if (rating === 1) log.again++;
     else if (rating === 2) log.hard++;
@@ -514,6 +687,7 @@
     app.study.current = app.study.queue.shift() || null;
     app.study.flipped = false;
     stopSpeech();
+    resetCardTimer();
     scheduleSave();
     render();
   }
@@ -526,8 +700,15 @@
     } else {
       delete app.state.cardStates[snap.card.id];
     }
+    if (Array.isArray(app.state.reviewEvents) && app.state.reviewEvents.length) {
+      const lastIdx = app.state.reviewEvents.length - 1;
+      if (app.state.reviewEvents[lastIdx].ts === snap.eventTs && app.state.reviewEvents[lastIdx].cid === snap.card.id) {
+        app.state.reviewEvents.pop();
+      }
+    }
     const log = getTodayLog();
     log.reviewed = Math.max(0, log.reviewed - 1);
+    log.studyMs = Math.max(0, (log.studyMs || 0) - (snap.durMs || 0));
     if (snap.wasNew) log.newSeen = Math.max(0, (log.newSeen || 1) - 1);
     if (snap.rating === 1) log.again = Math.max(0, log.again - 1);
     else if (snap.rating === 2) log.hard = Math.max(0, log.hard - 1);
@@ -538,6 +719,7 @@
     app.study.queue = snap.prevQueue;
     app.study.flipped = false;
     app.study.doneInSession = Math.max(0, app.study.doneInSession - 1);
+    resetCardTimer();
     scheduleSave();
     showToast('直前の評価を取り消しました');
     render();
@@ -747,6 +929,7 @@
               <span class="badge badge-primary">${esc(deckLabel)}</span>
               ${c.tags ? `<span class="badge badge-muted">${esc(c.tags.replace(',', ' / '))}</span>` : ''}
               ${st.lapses >= 2 ? `<span class="badge badge-hard">苦手 (${st.lapses})</span>` : ''}
+              <span class="timer-pill" id="liveCardTimer" title="このカードの計測時間">⏱ 0:00</span>
             </div>
             <button class="icon-btn ${st.starred ? 'active' : ''}" id="btnStarCur" title="優先リストに登録">
               ${st.starred ? '★' : '☆'}
@@ -1187,14 +1370,461 @@
     `;
   }
 
-  /* ======================== RENDER: TAB 5 STATS & iPhone BACKUP ======================== */
+  /* ======================== MEMORY RESEARCH ANALYTICS ENGINE ======================== */
+  function computeMemoryAnalytics() {
+    const events = Array.isArray(app.state.reviewEvents) ? app.state.reviewEvents : [];
+    const states = app.state.cardStates || {};
+
+    // 1. Per-word acquisition cost (active study time + elapsed calendar time + reps)
+    const gradStudy = [], gradElapsed = [], gradReps = [];
+    const ret7Study = [], ret7Elapsed = [];
+    const mastStudy = [], mastElapsed = [];
+    const allStudiedStudy = [];
+    const wordRows = [];
+    let totalActiveStudyMs = 0;
+
+    for (const cid in states) {
+      const st = states[cid];
+      if (!st || st.status === 'new') continue;
+      const card = app.cardMap.get(cid);
+      const studyMs = st.totalStudyMs || 0;
+      totalActiveStudyMs += studyMs;
+      if (studyMs > 0) allStudiedStudy.push(studyMs);
+
+      if (st.graduatedAt) {
+        if (st.studyMsToGrad > 0) gradStudy.push(st.studyMsToGrad);
+        if (st.elapsedMsToGrad >= 0) gradElapsed.push(st.elapsedMsToGrad);
+        if (st.repsToGrad > 0) gradReps.push(st.repsToGrad);
+      }
+      if (st.retained7At) {
+        if (st.studyMsTo7d > 0) ret7Study.push(st.studyMsTo7d);
+        if (st.elapsedMsTo7d >= 0) ret7Elapsed.push(st.elapsedMsTo7d);
+      }
+      if (st.masteredAt) {
+        if (st.studyMsToMaster > 0) mastStudy.push(st.studyMsToMaster);
+        if (st.elapsedMsToMaster >= 0) mastElapsed.push(st.elapsedMsToMaster);
+      }
+
+      if (card) {
+        const lapses = st.lapseDelays || [];
+        const avgForgetMs = lapses.length ? lapses.reduce((a, b) => a + b, 0) / lapses.length : null;
+        const elapsedSinceFirst = st.firstSeenAt ? Math.max(0, (st.lastReviewedAt || Date.now()) - st.firstSeenAt) : null;
+        wordRows.push({
+          cid,
+          front: card.front,
+          deck: card.deck,
+          status: st.status,
+          interval: st.interval || 0,
+          studyMs,
+          reps: st.totalReviews || st.reps || 0,
+          lapses: st.lapses || 0,
+          elapsedToGrad: st.elapsedMsToGrad ?? null,
+          elapsedSinceFirst,
+          avgForgetMs,
+          lastReviewedAt: st.lastReviewedAt || 0,
+          graduated: Boolean(st.graduatedAt)
+        });
+      }
+    }
+
+    const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
+    const median = (arr) => {
+      if (!arr.length) return null;
+      const s = [...arr].sort((a, b) => a - b);
+      const mid = Math.floor(s.length / 2);
+      return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+    };
+
+    // 2. Forgetting time (days & hours until lapse) + empirical forgetting curve by elapsed bucket
+    const lapseDelaysAll = [];
+    const curveBuckets = [
+      { id: 'b0', lbl: '<1時間', maxMs: 3600000, total: 0, ok: 0 },
+      { id: 'b1', lbl: '1-12h',  maxMs: 12 * 3600000, total: 0, ok: 0 },
+      { id: 'b2', lbl: '12-24h', maxMs: 24 * 3600000, total: 0, ok: 0 },
+      { id: 'b3', lbl: '1-3日',  maxMs: 3 * DAY_MS, total: 0, ok: 0 },
+      { id: 'b4', lbl: '3-7日',  maxMs: 7 * DAY_MS, total: 0, ok: 0 },
+      { id: 'b5', lbl: '7-14日', maxMs: 14 * DAY_MS, total: 0, ok: 0 },
+      { id: 'b6', lbl: '14日+',  maxMs: Infinity, total: 0, ok: 0 }
+    ];
+
+    // Pair consecutive events per card to compute "Next-Review Stickiness" (真の翌回定着率)
+    // i.e., when you studied a card in the morning vs night, did you STILL remember it on the VERY NEXT review?
+    const nextOutcomeByEventIdx = new Array(events.length).fill(null);
+    const lastIdxByCard = new Map();
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (lastIdxByCard.has(ev.cid)) {
+        const prevIdx = lastIdxByCard.get(ev.cid);
+        nextOutcomeByEventIdx[prevIdx] = ev.r >= 2 ? 1 : 0; // remembered on next encounter
+      }
+      lastIdxByCard.set(ev.cid, i);
+    }
+
+    // Time-of-day bands (local iPhone time)
+    const timeSlots = [
+      { id: 'morning', lbl: '🌅 朝 (5:00〜10:59)',   test: (h) => h >= 5 && h <= 10, count: 0, ok: 0, durSum: 0, nextTot: 0, nextOk: 0 },
+      { id: 'midday',  lbl: '☀️ 昼 (11:00〜15:59)',  test: (h) => h >= 11 && h <= 15, count: 0, ok: 0, durSum: 0, nextTot: 0, nextOk: 0 },
+      { id: 'evening', lbl: '🌇 夕 (16:00〜19:59)',  test: (h) => h >= 16 && h <= 19, count: 0, ok: 0, durSum: 0, nextTot: 0, nextOk: 0 },
+      { id: 'night',   lbl: '🌙 夜 (20:00〜23:59)',  test: (h) => h >= 20 && h <= 23, count: 0, ok: 0, durSum: 0, nextTot: 0, nextOk: 0 },
+      { id: 'late',    lbl: '🌌 深夜 (0:00〜4:59)',  test: (h) => h >= 0 && h <= 4,   count: 0, ok: 0, durSum: 0, nextTot: 0, nextOk: 0 }
+    ];
+
+    const dayType = {
+      weekday: { count: 0, ok: 0, durSum: 0, nextTot: 0, nextOk: 0, days: new Set() },
+      holiday: { count: 0, ok: 0, durSum: 0, nextTot: 0, nextOk: 0, days: new Set() }
+    };
+
+    const dowNames = ['日', '月', '火', '水', '木', '金', '土'];
+    const byDow = dowNames.map((name, idx) => ({ idx, name, count: 0, ok: 0, durSum: 0 }));
+
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const remembered = ev.r >= 2 ? 1 : 0; // rating 1 = Again (forgot), 2/3/4 = recalled
+      const nextOk = nextOutcomeByEventIdx[i];
+
+      if (ev.lp && ev.el > 0) {
+        lapseDelaysAll.push(ev.el);
+      }
+      if (ev.el !== null && ev.el !== undefined && ev.el > 0) {
+        for (const b of curveBuckets) {
+          if (ev.el <= b.maxMs) {
+            b.total++;
+            b.ok += remembered;
+            break;
+          }
+        }
+      }
+
+      const slot = timeSlots.find((s) => s.test(ev.hr)) || timeSlots[0];
+      slot.count++;
+      slot.ok += remembered;
+      slot.durSum += (ev.dur || 0);
+      if (nextOk !== null) { slot.nextTot++; slot.nextOk += nextOk; }
+
+      const dtKey = ev.hol ? 'holiday' : 'weekday';
+      const dObj = new Date(ev.ts);
+      const dayIso = `${dObj.getFullYear()}-${dObj.getMonth() + 1}-${dObj.getDate()}`;
+      dayType[dtKey].count++;
+      dayType[dtKey].ok += remembered;
+      dayType[dtKey].durSum += (ev.dur || 0);
+      dayType[dtKey].days.add(dayIso);
+      if (nextOk !== null) { dayType[dtKey].nextTot++; dayType[dtKey].nextOk += nextOk; }
+
+      if (ev.dow >= 0 && ev.dow <= 6) {
+        byDow[ev.dow].count++;
+        byDow[ev.dow].ok += remembered;
+        byDow[ev.dow].durSum += (ev.dur || 0);
+      }
+    }
+
+    // Reorder dow to Mon..Sun for cleaner Japanese display
+    const dowMonFirst = [byDow[1], byDow[2], byDow[3], byDow[4], byDow[5], byDow[6], byDow[0]];
+
+    return {
+      eventCount: events.length,
+      studiedWords: wordRows.length,
+      totalActiveStudyMs,
+      avgStudyPerStudiedWordMs: avg(allStudiedStudy),
+      gradCount: gradStudy.length,
+      avgGradStudyMs: avg(gradStudy),
+      avgGradElapsedMs: avg(gradElapsed),
+      avgGradReps: avg(gradReps),
+      ret7Count: ret7Study.length,
+      avg7dStudyMs: avg(ret7Study),
+      avg7dElapsedMs: avg(ret7Elapsed),
+      mastCount: mastStudy.length,
+      avgMasterStudyMs: avg(mastStudy),
+      avgMasterElapsedMs: avg(mastElapsed),
+      lapseCount: lapseDelaysAll.length,
+      avgForgetMs: avg(lapseDelaysAll),
+      medianForgetMs: median(lapseDelaysAll),
+      minForgetMs: lapseDelaysAll.length ? Math.min(...lapseDelaysAll) : null,
+      maxForgetMs: lapseDelaysAll.length ? Math.max(...lapseDelaysAll) : null,
+      curveBuckets,
+      timeSlots,
+      dayType,
+      dowMonFirst,
+      wordRows
+    };
+  }
+
+  function renderMemoryLabTab() {
+    const a = computeMemoryAnalytics();
+
+    const pctStr = (ok, tot) => (tot > 0 ? `${Math.round((ok / tot) * 100)}%` : '—');
+    const secStr = (durSum, cnt) => (cnt > 0 ? `${(durSum / cnt / 1000).toFixed(1)}秒` : '—');
+
+    // Auto insight sentence (morning vs night + weekday vs holiday)
+    const insights = [];
+    const morn = a.timeSlots[0];
+    const night = a.timeSlots[3];
+    if (morn.count >= 5 && night.count >= 5) {
+      const mRate = morn.nextTot >= 3 ? Math.round((morn.nextOk / morn.nextTot) * 100) : Math.round((morn.ok / morn.count) * 100);
+      const nRate = night.nextTot >= 3 ? Math.round((night.nextOk / night.nextTot) * 100) : Math.round((night.ok / night.count) * 100);
+      const metricLbl = (morn.nextTot >= 3 && night.nextTot >= 3) ? '翌回定着率' : '想起率';
+      if (mRate > nRate + 2) {
+        insights.push(`<strong>朝型優位：</strong>朝の${metricLbl}（${mRate}%）が夜（${nRate}%）より <strong>+${mRate - nRate}pt</strong> 高い傾向です。`);
+      } else if (nRate > mRate + 2) {
+        insights.push(`<strong>夜型優位：</strong>夜の${metricLbl}（${nRate}%）が朝（${mRate}%）より <strong>+${nRate - mRate}pt</strong> 高い傾向です。`);
+      } else {
+        insights.push(`<strong>朝・夜ほぼ互角：</strong>朝（${mRate}%）と夜（${nRate}%）の${metricLbl}に大きな差はありません。`);
+      }
+    }
+    const wd = a.dayType.weekday, hd = a.dayType.holiday;
+    if (wd.count >= 5 && hd.count >= 5) {
+      const wdR = Math.round((wd.ok / wd.count) * 100);
+      const hdR = Math.round((hd.ok / hd.count) * 100);
+      if (wdR !== hdR) {
+        insights.push(hdR > wdR
+          ? `<strong>休日の方が高保持：</strong>休日（${hdR}%）が平日（${wdR}%）を +${hdR - wdR}pt 上回っています。`
+          : `<strong>平日の方が高保持：</strong>平日（${wdR}%）が休日（${hdR}%）を +${wdR - hdR}pt 上回っています。`);
+      }
+    }
+    if (a.medianForgetMs) {
+      insights.push(`<strong>忘却半減期（中央値）：</strong>覚えた単語を忘れるまでの典型時間は <strong>${formatDaysHours(a.medianForgetMs)}</strong> です。`);
+    }
+    const insightHtml = insights.length
+      ? `<div class="insight-banner">${insights.join('<br>')}</div>`
+      : `<div class="insight-banner"><strong>記憶研究データ収集中（現在 ${a.eventCount}件）：</strong>朝・夜や平日・休日に復習を重ねると、あなた専用の「覚える時間」「忘れる時間」「最適時間帯」が自動で解析されます。</div>`;
+
+    // Extrapolation: hours per 100 words
+    const baseWordMs = a.avgGradStudyMs || a.avgStudyPerStudiedWordMs;
+    const per100Hrs = baseWordMs ? `${((baseWordMs * 100) / 3600000).toFixed(1)}時間` : '—';
+    const per1000Hrs = baseWordMs ? `${((baseWordMs * 1000) / 3600000).toFixed(1)}時間` : '—';
+
+    // Determine best time slot (with >= 3 samples)
+    let bestSlotId = null, bestSlotScore = -1;
+    for (const sl of a.timeSlots) {
+      if (sl.count >= 3) {
+        const sc = sl.nextTot >= 3 ? sl.nextOk / sl.nextTot : sl.ok / sl.count;
+        if (sc > bestSlotScore) { bestSlotScore = sc; bestSlotId = sl.id; }
+      }
+    }
+
+    // Weekday vs Holiday winner
+    const wdRate = wd.count ? wd.ok / wd.count : -1;
+    const hdRate = hd.count ? hd.ok / hd.count : -1;
+    const wdWin = wd.count >= 3 && hd.count >= 3 && wdRate > hdRate;
+    const hdWin = wd.count >= 3 && hd.count >= 3 && hdRate > wdRate;
+
+    // Sort per-word memory list
+    const sortedWords = [...a.wordRows].sort((x, y) => {
+      if (app.labWordSort === 'lapses') return (y.lapses - x.lapses) || (y.studyMs - x.studyMs);
+      if (app.labWordSort === 'elapsed') return ((y.elapsedToGrad ?? y.elapsedSinceFirst ?? 0) - (x.elapsedToGrad ?? x.elapsedSinceFirst ?? 0));
+      if (app.labWordSort === 'recent') return (y.lastReviewedAt - x.lastReviewedAt);
+      return (y.studyMs - x.studyMs);
+    });
+    const wordSlice = sortedWords.slice(0, app.labWordLimit);
+
+    return `
+      ${insightHtml}
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">1単語を覚えるのにかかる時間・日数</h3>
+          <span class="badge badge-primary">累計 ${formatStudyMs(a.totalActiveStudyMs)}</span>
+        </div>
+        <div class="lab-kpi-grid">
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">1単語の実学習時間（習得平均）</span>
+            <span class="lab-kpi-val">${a.avgGradStudyMs ? formatStudyMs(a.avgGradStudyMs) : (a.avgStudyPerStudiedWordMs ? formatStudyMs(a.avgStudyPerStudiedWordMs) : '—')}</span>
+            <span class="lab-kpi-sub">100語換算：${per100Hrs} ／ 1,000語：${per1000Hrs}</span>
+          </div>
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">初回→習得の経過日数・時間</span>
+            <span class="lab-kpi-val">${a.avgGradElapsedMs !== null ? formatDaysHours(a.avgGradElapsedMs) : '—'}</span>
+            <span class="lab-kpi-sub">対象：初回習得済 ${a.gradCount}語</span>
+          </div>
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">中期定着（間隔7日+）まで</span>
+            <span class="lab-kpi-val">${a.avg7dElapsedMs !== null ? formatDaysHours(a.avg7dElapsedMs) : '—'}</span>
+            <span class="lab-kpi-sub">実学習：${a.avg7dStudyMs ? formatStudyMs(a.avg7dStudyMs) : '—'}（${a.ret7Count}語）</span>
+          </div>
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">長期定着（間隔21日+）まで</span>
+            <span class="lab-kpi-val">${a.avgMasterElapsedMs !== null ? formatDaysHours(a.avgMasterElapsedMs) : '—'}</span>
+            <span class="lab-kpi-sub">実学習：${a.avgMasterStudyMs ? formatStudyMs(a.avgMasterStudyMs) : '—'}（${a.mastCount}語）</span>
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-3);line-height:1.5;">
+          平均復習回数（初回習得まで）：<strong>${a.avgGradReps ? `${a.avgGradReps.toFixed(1)}回` : '—'}</strong> ／ 画面オフ・放置時は自動で計測一時停止（1回上限2分）
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">忘却分析（何日・何時間で忘れるか）</h3>
+          <span class="badge badge-hard">忘却記録 ${a.lapseCount}回</span>
+        </div>
+        <div class="lab-kpi-grid">
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">平均忘却時間（前回正解→忘却）</span>
+            <span class="lab-kpi-val">${a.avgForgetMs ? formatDaysHours(a.avgForgetMs) : '—'}</span>
+            <span class="lab-kpi-sub">最短 ${a.minForgetMs ? formatDaysHours(a.minForgetMs) : '—'} 〜 最長 ${a.maxForgetMs ? formatDaysHours(a.maxForgetMs) : '—'}</span>
+          </div>
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">中央値（典型的な忘却ライン）</span>
+            <span class="lab-kpi-val">${a.medianForgetMs ? formatDaysHours(a.medianForgetMs) : '—'}</span>
+            <span class="lab-kpi-sub">一度覚えた後に「もう一度」を押した経過時間</span>
+          </div>
+        </div>
+        <div style="font-size:12px;font-weight:700;color:var(--text-2);margin-top:6px;">経過時間別の実測記憶保持率（あなたの忘却曲線）</div>
+        <div class="curve-chart">
+          ${a.curveBuckets.map((b) => {
+            const pct = b.total > 0 ? Math.round((b.ok / b.total) * 100) : null;
+            const h = pct !== null ? Math.max(8, Math.round((pct / 100) * 68)) : 4;
+            const col = pct === null ? 'var(--border-strong)' : pct >= 80 ? 'var(--good)' : pct >= 60 ? 'var(--hard)' : 'var(--again)';
+            return `
+              <div class="curve-col" title="${b.lbl}: ${b.ok}/${b.total}件">
+                <span class="curve-pct">${pct !== null ? `${pct}%` : '—'}</span>
+                <div class="curve-bar-wrap"><div class="curve-bar" style="height:${h}px;background:${col};"></div></div>
+                <span class="curve-lbl">${b.lbl}</span>
+                <span style="font-size:9px;color:var(--text-3);">(${b.total})</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">時間帯別 記憶効率（朝 vs 昼 vs 夕 vs 夜）</h3>
+          <span style="font-size:11px;color:var(--text-3);">翌回定着率＝次回忘れなかった率</span>
+        </div>
+        ${a.timeSlots.map((sl) => {
+          const rPct = sl.count ? Math.round((sl.ok / sl.count) * 100) : 0;
+          const nPct = sl.nextTot ? Math.round((sl.nextOk / sl.nextTot) * 100) : null;
+          const isBest = sl.id === bestSlotId;
+          return `
+            <div class="slot-row">
+              <div class="slot-head">
+                <span>${sl.lbl} ${isBest ? '<span class="badge badge-good">最高効率</span>' : ''}</span>
+                <span style="font-variant-numeric:tabular-nums;">${sl.count > 0 ? `${rPct}%` : '—'}</span>
+              </div>
+              <div class="bar-track">
+                <div class="bar-fill" style="width:${sl.count ? rPct : 0}%;background:${isBest ? 'var(--good)' : 'var(--primary)'};"></div>
+              </div>
+              <div class="slot-stats">
+                <span>復習 ${sl.count}回</span>
+                <span>翌回定着率 ${nPct !== null ? `<strong>${nPct}%</strong>(${sl.nextTot})` : '計測待ち'}</span>
+                <span>平均 ${secStr(sl.durSum, sl.count)}/枚</span>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">平日 vs 休日（土日・日本の祝日）</h3>
+        </div>
+        <div class="compare-2col">
+          <div class="compare-box ${wdWin ? 'winner' : ''}">
+            <div style="font-size:13px;font-weight:800;margin-bottom:6px;">💼 平日 ${wdWin ? '<span class="badge badge-good">優位</span>' : ''}</div>
+            <div style="font-size:22px;font-weight:800;font-variant-numeric:tabular-nums;">${pctStr(wd.ok, wd.count)}</div>
+            <div style="font-size:11px;color:var(--text-3);margin-bottom:6px;">想起率（${wd.count}回・${wd.days.size}日）</div>
+            <div style="font-size:11.5px;color:var(--text-2);">
+              翌回定着：<strong>${pctStr(wd.nextOk, wd.nextTot)}</strong><br>
+              平均速度：${secStr(wd.durSum, wd.count)}/枚<br>
+              総学習：${formatStudyMs(wd.durSum)}
+            </div>
+          </div>
+          <div class="compare-box ${hdWin ? 'winner' : ''}">
+            <div style="font-size:13px;font-weight:800;margin-bottom:6px;">🌿 休日（土日祝） ${hdWin ? '<span class="badge badge-good">優位</span>' : ''}</div>
+            <div style="font-size:22px;font-weight:800;font-variant-numeric:tabular-nums;">${pctStr(hd.ok, hd.count)}</div>
+            <div style="font-size:11px;color:var(--text-3);margin-bottom:6px;">想起率（${hd.count}回・${hd.days.size}日）</div>
+            <div style="font-size:11.5px;color:var(--text-2);">
+              翌回定着：<strong>${pctStr(hd.nextOk, hd.nextTot)}</strong><br>
+              平均速度：${secStr(hd.durSum, hd.count)}/枚<br>
+              総学習：${formatStudyMs(hd.durSum)}
+            </div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:6px;align-items:end;height:84px;margin-top:14px;">
+          ${a.dowMonFirst.map((d) => {
+            const p = d.count ? Math.round((d.ok / d.count) * 100) : null;
+            const h = p !== null ? Math.max(8, Math.round((p / 100) * 46)) : 4;
+            const isWknd = d.idx === 0 || d.idx === 6;
+            return `
+              <div class="curve-col">
+                <span class="curve-pct">${p !== null ? `${p}%` : '—'}</span>
+                <div style="width:100%;max-width:22px;height:${h}px;border-radius:5px;background:${p === null ? 'var(--surface-2)' : isWknd ? 'var(--accent)' : 'var(--primary)'};"></div>
+                <span class="curve-lbl" style="${isWknd ? 'color:var(--accent);font-weight:700;' : ''}">${d.name}(${d.count})</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">単語別の記憶コスト・忘却ログ</h3>
+          <select class="select-sm" id="setLabWordSort">
+            <option value="studyTime" ${app.labWordSort === 'studyTime' ? 'selected' : ''}>実学習時間が長い順</option>
+            <option value="lapses" ${app.labWordSort === 'lapses' ? 'selected' : ''}>忘却が多い順</option>
+            <option value="elapsed" ${app.labWordSort === 'elapsed' ? 'selected' : ''}>経過日数が長い順</option>
+            <option value="recent" ${app.labWordSort === 'recent' ? 'selected' : ''}>最近学習した順</option>
+          </select>
+        </div>
+        ${wordSlice.length === 0 ? `
+          <div style="font-size:12.5px;color:var(--text-3);padding:12px 0;text-align:center;">
+            まだ学習記録がありません。「復習」タブでカードを1枚解くとここに記録されます。
+          </div>
+        ` : wordSlice.map((w) => `
+          <div class="mem-word-row" data-inspect-card="${w.cid}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(w.front)}</strong>
+              <span class="badge ${w.interval >= 21 ? 'badge-good' : w.graduated ? 'badge-primary' : 'badge-muted'}">${w.interval >= 21 ? `定着 ${w.interval}日` : w.graduated ? `復習 ${w.interval}日` : '学習中'}</span>
+            </div>
+            <div class="slot-stats">
+              <span>実学習 <strong>${formatStudyMs(w.studyMs)}</strong></span>
+              <span>経過 ${w.elapsedToGrad !== null ? `習得まで ${formatDaysHours(w.elapsedToGrad)}` : formatDaysHours(w.elapsedSinceFirst)}</span>
+              <span>復習 ${w.reps}回</span>
+              ${w.lapses > 0 ? `<span style="color:var(--again);">忘却 ${w.lapses}回${w.avgForgetMs ? `（平均 ${formatDaysHours(w.avgForgetMs)}）` : ''}</span>` : ''}
+            </div>
+          </div>
+        `).join('')}
+        ${sortedWords.length > wordSlice.length ? `
+          <button class="btn-secondary" style="width:100%;margin-top:8px;" id="btnMoreLabWords">さらに20語を表示（全${sortedWords.length}語）</button>
+        ` : ''}
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">研究用データ書き出し（CSV）</h3>
+          <span class="badge badge-muted">Excel / Python対応</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-2);margin-bottom:10px;line-height:1.55;">
+          全レビューの時系列ログ（時刻・曜日・祝日フラグ・回答秒数・経過時間・忘却有無）や単語別サマリーを CSV で出力して独自に統計分析できます。
+        </div>
+        <div class="btn-row">
+          <button class="btn-primary" style="flex:1;padding:11px 12px;font-size:13px;" id="btnExportEventsCsv">📊 全レビューログ CSV (${a.eventCount}行)</button>
+          <button class="btn-secondary" id="btnExportWordsCsv">📄 単語別サマリー CSV</button>
+        </div>
+      </section>
+    `;
+  }
+
+  /* ======================== RENDER: TAB 5 STATS & BACKUP ======================== */
   function renderStatsTab() {
+    const seg = `
+      <div class="seg-tabs">
+        <button class="seg-btn ${app.statsSub === 'overview' ? 'active' : ''}" data-ssub="overview">📊 履歴＆バックアップ</button>
+        <button class="seg-btn ${app.statsSub === 'lab' ? 'active' : ''}" data-ssub="lab">🧬 記憶研究ラボ</button>
+      </div>
+    `;
+
+    if (app.statsSub === 'lab') {
+      return seg + renderMemoryLabTab();
+    }
+
     const streak = calcStreak();
-    let totalReviews = 0, totalGoodEasy = 0;
+    let totalReviews = 0, totalGoodEasy = 0, totalStudyMs = 0;
     for (const k in app.state.dailyLogs) {
       const l = app.state.dailyLogs[k];
       totalReviews += (l.reviewed || 0);
       totalGoodEasy += (l.good || 0) + (l.easy || 0);
+      totalStudyMs += (l.studyMs || 0);
     }
     const accuracy = totalReviews > 0 ? Math.round((totalGoodEasy / totalReviews) * 100) : 0;
 
@@ -1249,7 +1879,7 @@
 
     const s = app.state.settings;
 
-    return `
+    return seg + `
       <section class="panel">
         <div class="panel-header">
           <h3 class="panel-title">学習サマリー</h3>
@@ -1258,7 +1888,7 @@
         <div class="hero-metrics" style="justify-content:space-between;">
           <div class="metric-item"><span class="metric-val">${totalReviews.toLocaleString()}</span><span class="metric-lbl">累計復習回数</span></div>
           <div class="metric-item"><span class="metric-val">${accuracy}%</span><span class="metric-lbl">正答率(普通以上)</span></div>
-          <div class="metric-item"><span class="metric-val">${Object.values(app.state.drillStates).filter((x) => x.correct).length}/${(app.bundle.grammarDrills || []).length}</span><span class="metric-lbl">文法4択正解</span></div>
+          <div class="metric-item"><span class="metric-val">${formatStudyMs(totalStudyMs)}</span><span class="metric-lbl">累計実学習時間</span></div>
           <div class="metric-item"><span class="metric-val">${Object.keys(app.state.readingStates).length}/${(app.bundle.readingPassages || []).length}</span><span class="metric-lbl">長文読了</span></div>
         </div>
       </section>
@@ -1297,7 +1927,7 @@
         </div>
         <div style="font-size:12.5px;color:var(--text-2);margin-bottom:12px;line-height:1.6;">
           サーバー通信なしで端末内ブラウザに自動保存されます（最終保存：${esc(savedTime)}）。<br>
-          Safariのデータ削除や機種変更に備え、定期的に<strong>クラウドストレージや端末のファイル保存先</strong>へJSONバックアップを保存できます。
+          記憶研究ログ（${(app.state.reviewEvents || []).length}件）もバックアップJSONに丸ごと含まれます。
         </div>
         <div class="btn-row">
           <button class="btn-primary" style="flex:1;padding:12px 14px;font-size:14px;" id="btnExportBackup">📤 ファイルへバックアップ保存</button>
@@ -1408,7 +2038,15 @@
         ${card.audio ? `<div><strong>例文：</strong>${esc(card.audio)}</div>` : ''}
         ${card.phonetics ? `<div><strong>音声変化：</strong>${esc(card.phonetics)}</div>` : ''}
         ${card.procedure ? `<div><strong>聴解手順：</strong>${esc(card.procedure)}</div>` : ''}
-        <div><strong>学習状況：</strong>${st.status === 'new' ? '未学習' : `${st.status} / 間隔 ${st.interval}日 / 復習 ${st.reps}回`}</div>
+        <div><strong>学習状況：</strong>${st.status === 'new' ? '未学習' : `${st.status} / 間隔 ${st.interval}日 / 復習 ${st.totalReviews || st.reps}回`}</div>
+        ${st.firstSeenAt ? `
+          <div style="border-top:1px dashed var(--border-strong);padding-top:6px;margin-top:2px;">
+            <strong>記憶ログ：</strong>
+            実学習 ${formatStudyMs(st.totalStudyMs || 0)}
+            ${st.elapsedMsToGrad !== undefined ? ` ／ 初回→習得 ${formatDaysHours(st.elapsedMsToGrad)}` : ` ／ 初回から ${formatDaysHours(Date.now() - st.firstSeenAt)}`}
+            ${(st.lapseDelays && st.lapseDelays.length) ? ` ／ 忘却 ${st.lapses}回（平均 ${formatDaysHours(st.lapseDelays.reduce((a, b) => a + b, 0) / st.lapseDelays.length)}で忘却）` : ''}
+          </div>
+        ` : ''}
       </div>
       <div class="btn-row">
         <button class="audio-btn" id="shSpeakWord">🔊 単語</button>
@@ -1503,26 +2141,22 @@
     };
   }
 
-  /* ======================== BACKUP & RESTORE (iPhone Friendly) ======================== */
+  /* ======================== BACKUP, RESTORE & RESEARCH CSV EXPORT ======================== */
   function buildBackupPayload() {
     return JSON.stringify({
       app: 'LexiDeck',
-      schemaVersion: 1,
+      schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       state: app.state
     }, null, 2);
   }
 
-  async function exportBackupFile() {
-    const json = buildBackupPayload();
-    const fname = `lexideck-backup-${todayStr()}.json`;
-    const file = new File([json], fname, { type: 'application/json' });
-
-    // On iPhone Safari, navigator.share lets user save directly to iCloud Drive / Files app!
+  async function shareOrDownloadFile(content, fname, mime, shareTitle) {
+    const file = new File([content], fname, { type: mime });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       try {
-        await navigator.share({ files: [file], title: 'LexiDeck 学習履歴バックアップ' });
-        showToast('共有シートからバックアップを保存しました');
+        await navigator.share({ files: [file], title: shareTitle });
+        showToast('共有シートから保存しました');
         return;
       } catch (err) {
         if (err && err.name === 'AbortError') return;
@@ -1539,14 +2173,100 @@
     showToast(`${fname} をダウンロードしました`);
   }
 
+  async function exportBackupFile() {
+    await shareOrDownloadFile(buildBackupPayload(), `lexideck-backup-${todayStr()}.json`, 'application/json', 'LexiDeck 学習履歴バックアップ');
+  }
+
+  function csvCell(v) {
+    const s = String(v ?? '');
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+
+  async function exportReviewEventsCsv() {
+    const events = app.state.reviewEvents || [];
+    if (!events.length) {
+      showToast('まだ出力できるレビューログがありません');
+      return;
+    }
+    const dowJp = ['日', '月', '火', '水', '木', '金', '土'];
+    const header = ['timestamp_iso', 'local_date', 'hour', 'time_band', 'weekday', 'is_holiday', 'card_id', 'word', 'deck', 'rating', 'recalled', 'study_sec', 'elapsed_hours', 'is_lapse', 'prev_status', 'next_status', 'next_interval_days'];
+    const rows = [header.join(',')];
+    for (const ev of events) {
+      const d = new Date(ev.ts);
+      const localDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const band = ev.hr >= 5 && ev.hr <= 10 ? 'morning' : ev.hr <= 15 ? 'midday' : ev.hr <= 19 ? 'evening' : ev.hr <= 23 ? 'night' : 'late_night';
+      const card = app.cardMap.get(ev.cid);
+      rows.push([
+        d.toISOString(),
+        localDate,
+        ev.hr,
+        band,
+        dowJp[ev.dow] || '',
+        ev.hol ? 1 : 0,
+        ev.cid,
+        card ? card.front : '',
+        ev.dk || '',
+        ev.r,
+        ev.r >= 2 ? 1 : 0,
+        ((ev.dur || 0) / 1000).toFixed(2),
+        ev.el !== null && ev.el !== undefined ? (ev.el / 3600000).toFixed(2) : '',
+        ev.lp ? 1 : 0,
+        ev.ps || '',
+        ev.ns || '',
+        ev.ivl ?? ''
+      ].map(csvCell).join(','));
+    }
+    await shareOrDownloadFile('\uFEFF' + rows.join('\r\n'), `lexideck-review-log-${todayStr()}.csv`, 'text/csv;charset=utf-8', 'LexiDeck 記憶研究レビューログCSV');
+  }
+
+  async function exportWordSummaryCsv() {
+    const a = computeMemoryAnalytics();
+    if (!a.wordRows.length) {
+      showToast('まだ出力できる単語ログがありません');
+      return;
+    }
+    const header = ['card_id', 'word', 'deck', 'status', 'interval_days', 'total_reviews', 'total_study_sec', 'total_study_hours', 'hours_to_graduate', 'days_to_graduate', 'lapses', 'avg_forget_hours', 'avg_forget_days'];
+    const rows = [header.join(',')];
+    for (const w of a.wordRows) {
+      rows.push([
+        w.cid,
+        w.front,
+        w.deck,
+        w.status,
+        w.interval,
+        w.reps,
+        (w.studyMs / 1000).toFixed(1),
+        (w.studyMs / 3600000).toFixed(4),
+        w.elapsedToGrad !== null ? (w.elapsedToGrad / 3600000).toFixed(2) : '',
+        w.elapsedToGrad !== null ? (w.elapsedToGrad / DAY_MS).toFixed(2) : '',
+        w.lapses,
+        w.avgForgetMs !== null ? (w.avgForgetMs / 3600000).toFixed(2) : '',
+        w.avgForgetMs !== null ? (w.avgForgetMs / DAY_MS).toFixed(2) : ''
+      ].map(csvCell).join(','));
+    }
+    await shareOrDownloadFile('\uFEFF' + rows.join('\r\n'), `lexideck-word-memory-${todayStr()}.csv`, 'text/csv;charset=utf-8', 'LexiDeck 単語別記憶サマリーCSV');
+  }
+
   function applyBackupJson(rawText) {
     try {
       const parsed = JSON.parse(rawText);
       const st = parsed.state || parsed;
       if (!st || typeof st.cardStates !== 'object') throw new Error('Invalid format');
+      // Merge reviewEvents without duplicates
+      const existingEvents = Array.isArray(app.state.reviewEvents) ? app.state.reviewEvents : [];
+      const incomingEvents = Array.isArray(st.reviewEvents) ? st.reviewEvents : [];
+      const evKeySet = new Set(existingEvents.map((e) => `${e.ts}_${e.cid}`));
+      const mergedEvents = [...existingEvents];
+      for (const ev of incomingEvents) {
+        const k = `${ev.ts}_${ev.cid}`;
+        if (!evKeySet.has(k)) { evKeySet.add(k); mergedEvents.push(ev); }
+      }
+      mergedEvents.sort((a, b) => a.ts - b.ts);
+
       app.state = {
         cardStates: { ...app.state.cardStates, ...st.cardStates },
         dailyLogs: { ...app.state.dailyLogs, ...st.dailyLogs },
+        reviewEvents: mergedEvents,
         drillStates: { ...app.state.drillStates, ...st.drillStates },
         readingStates: { ...app.state.readingStates, ...st.readingStates },
         customCards: st.customCards || app.state.customCards,
@@ -1556,7 +2276,7 @@
       hydrateCards();
       applyTheme();
       scheduleSave(true);
-      showToast('学習履歴を正常に復元・統合しました！');
+      showToast('学習履歴・記憶研究データを復元しました！');
       render();
     } catch (e) {
       showToast('バックアップJSONの形式が正しくありません');
@@ -1590,6 +2310,7 @@
     }
 
     bindViewEvents();
+    updateLiveTimerUI();
   }
 
   function bindViewEvents() {
@@ -1603,9 +2324,9 @@
       };
     });
 
-    // Anki session controls
+    // SRS session controls
     if ($('#btnExitStudy')) {
-      $('#btnExitStudy').onclick = () => { stopSpeech(); app.study = null; render(); };
+      $('#btnExitStudy').onclick = () => { stopSpeech(); stopCardTimer(); app.study = null; render(); };
     }
     if ($('#btnUndo')) $('#btnUndo').onclick = undoLastRating;
     if ($('#btnStarCur') && app.study?.current) {
@@ -1860,7 +2581,19 @@
     if ($('#btnOpenAddCard')) $('#btnOpenAddCard').onclick = () => openAddCardSheet();
     if ($('#btnOpenTsvImport')) $('#btnOpenTsvImport').onclick = openTsvImportSheet;
 
-    // Stats & Settings controls
+    // Stats, Memory Research Lab & Settings controls
+    view.querySelectorAll('[data-ssub]').forEach((el) => {
+      el.onclick = () => { app.statsSub = el.dataset.ssub; render(); };
+    });
+    if ($('#setLabWordSort')) {
+      $('#setLabWordSort').onchange = (e) => { app.labWordSort = e.target.value; app.labWordLimit = 20; render(); };
+    }
+    if ($('#btnMoreLabWords')) {
+      $('#btnMoreLabWords').onclick = () => { app.labWordLimit += 20; render(); };
+    }
+    if ($('#btnExportEventsCsv')) $('#btnExportEventsCsv').onclick = exportReviewEventsCsv;
+    if ($('#btnExportWordsCsv')) $('#btnExportWordsCsv').onclick = exportWordSummaryCsv;
+
     if ($('#btnExportBackup')) $('#btnExportBackup').onclick = exportBackupFile;
     if ($('#btnCopyBackup')) {
       $('#btnCopyBackup').onclick = async () => {
@@ -1930,7 +2663,7 @@
       btn.onclick = () => {
         stopSpeech();
         app.tab = btn.dataset.tab;
-        if (app.tab !== 'anki') app.study = null;
+        if (app.tab !== 'anki') { stopCardTimer(); app.study = null; }
         window.scrollTo({ top: 0, behavior: 'instant' });
         render();
       };
@@ -1950,7 +2683,7 @@
       showToast(app.state.settings.accent === 'en-GB' ? '発音アクセント：イギリス英語 (UK)' : '発音アクセント：アメリカ英語 (US)');
     };
 
-    // Keyboard shortcuts (for desktop/iPad external keyboard)
+    // Keyboard shortcuts (for desktop/tablet external keyboard)
     window.addEventListener('keydown', (e) => {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
       if (app.tab === 'anki' && app.study && app.study.current) {
@@ -1961,9 +2694,14 @@
       }
     });
 
-    // Save safely on iOS app switch / backgrounding
+    // Pause active timer & save safely on app switch / screen lock
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') persistUserState();
+      if (document.visibilityState === 'hidden') {
+        pauseCardTimer();
+        persistUserState();
+      } else {
+        resumeCardTimer();
+      }
     });
   }
 
