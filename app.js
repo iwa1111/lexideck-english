@@ -29,7 +29,10 @@
     speechRate: 0.95,
     autoPlayAudio: false,
     dailyNewLimit: 20,
-    dailyGoal: 30
+    dailyGoal: 30,
+    scheduler: 'fsrs',     // fsrs | sm2
+    targetRetention: 0.90, // 0.85 | 0.90 | 0.95
+    studyMode: 'en2ja'     // en2ja | cloze | ja2en
   };
 
   /* ======================== APP STATE ======================== */
@@ -390,7 +393,7 @@
     return null;
   }
 
-  /* ======================== SM-2 SPACED REPETITION ENGINE ======================== */
+  /* ======================== RT x CONFIDENCE MASTERY & FSRS ENGINE ======================== */
   function getCardState(id) {
     return app.state.cardStates[id] || {
       status: 'new', // new | learning | review | relearning
@@ -400,23 +403,218 @@
       due: 0,        // timestamp ms
       lapses: 0,
       step: 0,
-      starred: false
+      starred: false,
+      fsrsS: 0,      // Memory Stability (days)
+      fsrsD: 5.0,    // Item Difficulty (1..10)
+      masteryScore: 0, // 0..100 fluency/mastery score
+      autoStreak: 0
     };
   }
 
-  // Returns { nextState, label } without mutating original
-  function computeNextSM2(st, rating) {
-    // rating: 1=Again, 2=Hard, 3=Good, 4=Easy
+  // ARTS (Mettler, Massey & Kellman, 2011/2016): classify retrieval speed relative to prompt complexity
+  function classifySpeedTier(card, rtMs, mode = 'en2ja') {
+    const isComplex = mode !== 'en2ja' || (card && (card.front.length > 26 || card.front.startsWith('[')));
+    const fastCut = isComplex ? 5000 : 2500;
+    const normCut = isComplex ? 10500 : 6000;
+    if (rtMs <= fastCut) return 'fast';
+    if (rtMs <= normCut) return 'normal';
+    return 'slow';
+  }
+
+  // Combines Response Time (RT) x Pre-flip Confidence x Outcome (ARTS + Butterfield & Metcalfe 2001/2006)
+  function evaluateRTConfidence(card, rtMs, conf, rating, mode = 'en2ja') {
+    const speedTier = classifySpeedTier(card, rtMs || 3500, mode);
+    const c = conf || 2; // 3=High, 2=Mid, 1=Low
+    const speedJp = speedTier === 'fast' ? '高速' : speedTier === 'normal' ? '標準' : '低速';
+
+    if (rating === 1) {
+      if (c === 3) {
+        return {
+          speedTier, speedJp, quadrant: 'hyper_err',
+          quadLabel: '🔥 高自信エラー（超修正チャンス）',
+          ivlMult: 1.0, scoreDelta: -22, isHyperErr: true, badgeCls: 'badge-hard'
+        };
+      }
+      return {
+        speedTier, speedJp, quadrant: 'lapsed',
+        quadLabel: '🔴 未習得・忘却',
+        ivlMult: 1.0, scoreDelta: -18, isHyperErr: false, badgeCls: 'badge-muted'
+      };
+    }
+
+    // Recalled (rating 2, 3, or 4)
+    if (c === 3 && speedTier === 'fast') {
+      return {
+        speedTier, speedJp, quadrant: 'auto',
+        quadLabel: '🟢 自動化（瞬時習得）',
+        ivlMult: 1.25, scoreDelta: rating === 4 ? 30 : 25, isHyperErr: false, badgeCls: 'badge-good'
+      };
+    }
+    if ((c === 3 && speedTier === 'normal') || (c === 2 && speedTier === 'fast')) {
+      return {
+        speedTier, speedJp, quadrant: 'solid',
+        quadLabel: '🔵 安定習得',
+        ivlMult: 1.05, scoreDelta: 16, isHyperErr: false, badgeCls: 'badge-primary'
+      };
+    }
+    if (speedTier === 'slow') {
+      return {
+        speedTier, speedJp, quadrant: 'effortful',
+        quadLabel: '🟡 努力想起（速度要強化）',
+        ivlMult: 0.78, scoreDelta: 6, isHyperErr: false, badgeCls: 'badge-hard'
+      };
+    }
+    if (c === 1) {
+      return {
+        speedTier, speedJp, quadrant: 'guess',
+        quadLabel: '🟠 偶然正解・勘（不安定）',
+        ivlMult: 0.65, scoreDelta: 3, isHyperErr: false, badgeCls: 'badge-hard'
+      };
+    }
+    return {
+      speedTier, speedJp, quadrant: 'solid',
+      quadLabel: '🔵 安定習得',
+      ivlMult: 1.0, scoreDelta: 12, isHyperErr: false, badgeCls: 'badge-primary'
+    };
+  }
+
+  function getMasteryStage(st) {
+    const score = st?.masteryScore || 0;
+    if (!st || st.status === 'new') return { code: 'new', label: '未学習', cls: 'badge-muted', score: 0 };
+    if (score >= 85 || ((st.autoStreak || 0) >= 2 && (st.interval || 0) >= 7)) {
+      return { code: 'auto', label: '🟢 自動化', cls: 'badge-good', score };
+    }
+    if (score >= 60) return { code: 'solid', label: '🔵 安定習得', cls: 'badge-primary', score };
+    if (score >= 30) return { code: 'effort', label: '🟡 努力想起', cls: 'badge-hard', score };
+    return { code: 'fragile', label: '🟠 定着途上', cls: 'badge-muted', score };
+  }
+
+  // FSRS Power-law Retrievability: R(t, S) = (1 + t / (9 * S))^-1 (Ye et al., KDD 2022)
+  function computeRetrievability(st, now = Date.now()) {
+    const S = st?.fsrsS || st?.interval || 0;
+    if (!st || st.status === 'new' || S <= 0 || !st.lastReviewedAt) return null;
+    const elapsedDays = Math.max(0, (now - st.lastReviewedAt) / DAY_MS);
+    return Math.pow(1 + elapsedDays / (9 * S), -1);
+  }
+
+  function intervalFromStability(S, targetR) {
+    const r = Math.min(0.97, Math.max(0.75, targetR || 0.90));
+    return Math.max(1, Math.round(9 * S * (1 / r - 1)));
+  }
+
+  // Build contextual Cloze deletion prompt from example sentence (Nation 2007 / Roediger & Karpicke 2006)
+  function buildClozePrompt(card) {
+    if (!card || !card.audio || card.front.startsWith('[')) return null;
+    const baseWord = card.front.replace(/\s*\([^)]*\)/g, '').trim();
+    if (!baseWord || baseWord.length < 3) return null;
+    const escRe = baseWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Match exact word/phrase or simple inflections (-s, -es, -ed, -d, -ing)
+    const stem = baseWord.endsWith('e') && baseWord.length > 4 ? baseWord.slice(0, -1) : baseWord;
+    const stemEsc = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pat = baseWord.includes(' ')
+      ? new RegExp(`\\b${escRe}\\b`, 'i')
+      : new RegExp(`\\b(${escRe}(?:s|es|ed|d|ing|ly)?|${stemEsc}(?:ed|ing|ies|ied))\\b`, 'i');
+    if (!pat.test(card.audio)) return null;
+    const hint = `${baseWord[0]}${'_'.repeat(Math.min(6, Math.max(3, baseWord.length - 1)))}`;
+    return esc(card.audio).replace(pat, `<span class="cloze-blank">${esc(hint)}</span>`);
+  }
+
+  // Returns { nextState, label } without mutating original (Supports FSRS DSR + SM-2 + ARTS RT x Confidence multiplier)
+  function computeNextSM2(st, rating, rtMeta = null) {
     const now = Date.now();
     const s = { ...st };
+    const useFSRS = (app.state.settings.scheduler || 'fsrs') === 'fsrs';
+    const targetR = Number(app.state.settings.targetRetention || 0.90);
+    const mult = rtMeta && rating >= 2 ? (rtMeta.ivlMult || 1.0) : 1.0;
 
+    if (useFSRS) {
+      const prevD = s.fsrsD || 5.0;
+      const prevS = s.fsrsS || (s.interval > 0 ? s.interval : 0);
+
+      if (s.status === 'new' || s.status === 'learning' || s.status === 'relearning') {
+        if (rating === 1) {
+          s.status = s.reps > 0 ? 'relearning' : 'learning';
+          s.step = 0;
+          s.interval = 0;
+          s.fsrsD = Math.min(10, prevD + 0.8);
+          s.fsrsS = Math.max(0.4, prevS > 0 ? prevS * 0.35 : 0.4);
+          s.due = now + 1 * MIN_MS;
+          return { nextState: s, label: '<1分' };
+        }
+        if (rating === 2) {
+          s.status = s.reps > 0 ? 'relearning' : 'learning';
+          const mins = s.step === 0 ? 5 : 10;
+          s.fsrsD = Math.min(10, prevD + 0.25);
+          s.fsrsS = Math.max(0.8, prevS || 1.2);
+          s.due = now + mins * MIN_MS;
+          return { nextState: s, label: `${mins}分` };
+        }
+        if (rating === 3) {
+          if (s.step === 0 && s.status !== 'relearning') {
+            s.status = 'learning';
+            s.step = 1;
+            s.fsrsD = Math.max(1, prevD - 0.1);
+            s.fsrsS = Math.max(1.5, prevS || 2.4);
+            s.due = now + 10 * MIN_MS;
+            return { nextState: s, label: '10分' };
+          }
+          s.status = 'review';
+          s.reps = (s.reps || 0) + 1;
+          const baseS = s.status === 'relearning' ? Math.max(1.2, prevS * 0.6) : 2.6;
+          s.fsrsS = Math.max(1.0, baseS * mult);
+          s.fsrsD = Math.max(1, prevD - 0.15);
+          s.interval = Math.max(1, intervalFromStability(s.fsrsS, targetR));
+          s.due = now + s.interval * DAY_MS;
+          return { nextState: s, label: formatInterval(s.interval) };
+        }
+        // Easy (4)
+        s.status = 'review';
+        s.reps = (s.reps || 0) + 1;
+        s.fsrsD = Math.max(1, prevD - 0.7);
+        s.fsrsS = Math.max(3.0, 5.5 * mult);
+        s.interval = Math.max(2, intervalFromStability(s.fsrsS, targetR));
+        s.due = now + s.interval * DAY_MS;
+        return { nextState: s, label: formatInterval(s.interval) };
+      }
+
+      // FSRS Review state
+      const elapsedDays = s.lastReviewedAt ? Math.max(0.1, (now - s.lastReviewedAt) / DAY_MS) : Math.max(1, s.interval || 1);
+      const S = Math.max(0.8, prevS || s.interval || 1);
+      const R = Math.pow(1 + elapsedDays / (9 * S), -1);
+
+      if (rating === 1) {
+        s.status = 'relearning';
+        s.lapses = (s.lapses || 0) + 1;
+        s.fsrsD = Math.min(10, prevD + 0.9);
+        s.fsrsS = Math.max(0.5, 0.32 * Math.pow(S, 0.65) * Math.exp(0.35 * (1 - R)));
+        s.interval = Math.max(1, Math.round(s.fsrsS));
+        s.step = 0;
+        s.due = now + 10 * MIN_MS;
+        if (s.lapses >= 3) s.starred = true;
+        return { nextState: s, label: '10分' };
+      }
+
+      const dDelta = rating === 2 ? 0.35 : rating === 3 ? -0.15 : -0.6;
+      const newD = Math.min(10, Math.max(1, prevD + dDelta));
+      const ratingMod = rating === 2 ? 0.78 : rating === 3 ? 1.0 : 1.32;
+      // Stability growth increases when recalled near the forgetting edge (low R = Desirable Difficulty)
+      const growth = 1 + 0.95 * (11 - newD) * Math.pow(S, -0.16) * (Math.exp(1.05 * (1 - R)) - 1) * ratingMod * mult;
+      const newS = Math.max(S + 0.5, S * Math.max(1.05, growth));
+      s.fsrsD = newD;
+      s.fsrsS = newS;
+      s.reps = (s.reps || 0) + 1;
+      s.interval = Math.max(1, intervalFromStability(newS, targetR));
+      s.due = now + s.interval * DAY_MS;
+      return { nextState: s, label: formatInterval(s.interval) };
+    }
+
+    // Legacy SM-2 scheduler (also modulated by ARTS RT x Confidence multiplier)
     if (s.status === 'new' || s.status === 'learning' || s.status === 'relearning') {
       if (rating === 1) {
         s.status = s.reps > 0 ? 'relearning' : 'learning';
         s.step = 0;
         s.interval = 0;
         s.due = now + 1 * MIN_MS;
-        if (st.status === 'review') s.lapses = (s.lapses || 0) + 1;
         return { nextState: s, label: '<1分' };
       }
       if (rating === 2) {
@@ -432,23 +630,20 @@
           s.due = now + 10 * MIN_MS;
           return { nextState: s, label: '10分' };
         }
-        // Graduate to review
         s.status = 'review';
         s.reps = (s.reps || 0) + 1;
-        s.interval = s.status === 'relearning' ? Math.max(1, Math.round((st.interval || 1) * 0.5)) : 1;
+        s.interval = Math.max(1, Math.round((st.status === 'relearning' ? Math.max(1, (st.interval || 1) * 0.5) : 1) * mult));
         s.due = now + s.interval * DAY_MS;
         return { nextState: s, label: formatInterval(s.interval) };
       }
-      // Easy (4) -> graduate immediately with 4 days
       s.status = 'review';
       s.reps = (s.reps || 0) + 1;
-      s.interval = 4;
+      s.interval = Math.max(2, Math.round(4 * mult));
       s.ease = Math.min(3.0, (s.ease || 2.5) + 0.15);
-      s.due = now + 4 * DAY_MS;
-      return { nextState: s, label: '4日' };
+      s.due = now + s.interval * DAY_MS;
+      return { nextState: s, label: formatInterval(s.interval) };
     }
 
-    // Status === 'review'
     const ivl = Math.max(1, s.interval || 1);
     const ef = Math.max(1.3, s.ease || 2.5);
     if (rating === 1) {
@@ -458,28 +653,59 @@
       s.interval = Math.max(1, Math.round(ivl * 0.25));
       s.step = 0;
       s.due = now + 10 * MIN_MS;
-      if (s.lapses >= 3) s.starred = true; // Auto-star leech cards
+      if (s.lapses >= 3) s.starred = true;
       return { nextState: s, label: '10分' };
     }
     if (rating === 2) {
       s.ease = Math.max(1.3, ef - 0.15);
-      s.interval = Math.max(ivl + 1, Math.round(ivl * 1.2));
+      s.interval = Math.max(ivl + 1, Math.round(ivl * 1.2 * mult));
       s.reps = (s.reps || 0) + 1;
       s.due = now + s.interval * DAY_MS;
       return { nextState: s, label: formatInterval(s.interval) };
     }
     if (rating === 3) {
-      s.interval = ivl === 1 ? 6 : Math.max(ivl + 1, Math.round(ivl * ef));
+      s.interval = Math.max(ivl + 1, Math.round((ivl === 1 ? 6 : ivl * ef) * mult));
       s.reps = (s.reps || 0) + 1;
       s.due = now + s.interval * DAY_MS;
       return { nextState: s, label: formatInterval(s.interval) };
     }
-    // Easy (4)
     s.ease = Math.min(3.0, ef + 0.15);
-    s.interval = Math.max(ivl + 2, Math.round(ivl * ef * 1.3));
+    s.interval = Math.max(ivl + 2, Math.round(ivl * ef * 1.3 * mult));
     s.reps = (s.reps || 0) + 1;
     s.due = now + s.interval * DAY_MS;
     return { nextState: s, label: formatInterval(s.interval) };
+  }
+
+  // Paul Nation (2007) Four Strands balance across recent 7 days
+  function computeFourStrands() {
+    const cutoff = Date.now() - 7 * DAY_MS;
+    const events = (app.state.reviewEvents || []).filter((e) => e.ts >= cutoff);
+    let inputPts = 0, formPts = 0, outputPts = 0, fluencyPts = 0;
+
+    for (const ev of events) {
+      if (ev.dk === 'listening') inputPts += 1.5;
+      else formPts += 1;
+      if (ev.md === 'cloze' || ev.md === 'ja2en') outputPts += 1.5;
+      if (ev.al) outputPts += 1.0; // Production effect (reading aloud)
+      if (ev.mq === 'auto' || ev.sp === 'fast') fluencyPts += 1.5;
+    }
+    for (let i = 0; i < 7; i++) {
+      const l = app.state.dailyLogs[todayStr(-i)];
+      if (!l) continue;
+      inputPts += (l.readings || 0) * 6;
+      formPts += (l.drills || 0) * 1.2;
+      fluencyPts += (l.readings || 0) * 2;
+    }
+    const total = Math.max(1, inputPts + formPts + outputPts + fluencyPts);
+    const hasData = (inputPts + formPts + outputPts + fluencyPts) > 0;
+    const strands = [
+      { id: 'input',   name: '① 意味インプット', sub: '長文読解・聴解', pct: hasData ? Math.round((inputPts / total) * 100) : 0, tip: '「長文読解」を1本読んで意味理解を増やしましょう' },
+      { id: 'form',    name: '② 言語形式学習',   sub: '単語・文法ドリル', pct: hasData ? Math.round((formPts / total) * 100) : 0, tip: '「復習」または「英文法ドリル」で語彙・文法を補強しましょう' },
+      { id: 'output',  name: '③ 産出アウトプット', sub: '文脈穴埋め・日→英・音読', pct: hasData ? Math.round((outputPts / total) * 100) : 0, tip: '復習画面を「🧩文脈穴埋め」か「🔁日→英」にし、声に出して音読しましょう' },
+      { id: 'fluency', name: '④ 流暢さ・自動化', sub: '2.5秒以内の瞬時想起', pct: hasData ? Math.round((fluencyPts / total) * 100) : 0, tip: '既知単語を高速(2.5秒以内)で想起して「🟢自動化」を増やしましょう' }
+    ];
+    const weakest = [...strands].sort((a, b) => a.pct - b.pct)[0];
+    return { strands, weakest, hasData };
   }
 
   function cardsForDeck(deckId) {
@@ -520,6 +746,8 @@
     const learnQ = [];
     const dueQ = [];
     const newQ = [];
+    const useFSRS = (app.state.settings.scheduler || 'fsrs') === 'fsrs';
+    const targetR = Number(app.state.settings.targetRetention || 0.90);
 
     for (const c of list) {
       const st = app.state.cardStates[c.id];
@@ -528,39 +756,45 @@
       } else if (st.status === 'learning' || st.status === 'relearning') {
         learnQ.push({ c, due: st.due || 0 });
       } else if (st.status === 'review' && st.due <= now) {
-        dueQ.push({ c, due: st.due || 0 });
+        const rEst = computeRetrievability(st, now);
+        // FSRS Desirable Difficulty ordering: prioritize cards closest to / below target retention
+        const urgency = useFSRS && rEst !== null ? Math.abs(rEst - targetR) - (rEst < targetR ? 0.5 : 0) : (st.due || 0);
+        dueQ.push({ c, due: st.due || 0, urgency });
       }
     }
     learnQ.sort((a, b) => a.due - b.due);
-    dueQ.sort((a, b) => a.due - b.due);
+    dueQ.sort((a, b) => useFSRS ? (a.urgency - b.urgency) : (a.due - b.due));
 
     const todayLog = getTodayLog();
     const remainingNew = deckId === 'priority'
       ? newQ.length
       : Math.max(0, (app.state.settings.dailyNewLimit || 20) - (todayLog.newSeen || 0));
 
-    // If 'all', sample balanced across priority/grammar/phrasal/markers/listening/band1-6
+    // Interleaving (Kornell & Bjork 2008): round-robin across grammar/phrasal/markers/listening/bands when studying 'all'
     let pickedNew = newQ.slice(0, remainingNew);
     if (deckId === 'all' && remainingNew > 0) {
       const priorityDecks = ['grammar', 'phrasal', 'markers', 'listening', 'band1', 'band2', 'band3', 'band4', 'band5', 'band6'];
+      const buckets = priorityDecks.map((dk) => newQ.filter((c) => c.deck === dk));
       pickedNew = [];
-      const perBucket = Math.max(2, Math.ceil(remainingNew / 6));
-      for (const dk of priorityDecks) {
-        for (const c of newQ) {
-          if (c.deck === dk && pickedNew.length < remainingNew) {
-            pickedNew.push(c);
-            if (pickedNew.filter((x) => x.deck === dk).length >= perBucket) break;
+      let round = 0;
+      while (pickedNew.length < remainingNew) {
+        let addedAny = false;
+        for (const b of buckets) {
+          if (b[round] && pickedNew.length < remainingNew) {
+            pickedNew.push(b[round]);
+            addedAny = true;
           }
         }
+        if (!addedAny) break;
+        round++;
       }
     }
 
     const queue = [...learnQ.map((x) => x.c), ...dueQ.map((x) => x.c), ...pickedNew];
     if (queue.length === 0) {
-      // Offer extra study (cram 10 new cards if available)
       if (newQ.length > 0) {
         const extra = newQ.slice(0, 10);
-        app.study = { deckId, queue: extra.slice(1), current: extra[0], flipped: false, undoStack: [], doneInSession: 0, totalInitial: extra.length, extraMode: true };
+        app.study = { deckId, queue: extra.slice(1), current: extra[0], flipped: false, confidence: null, rtMs: null, aloudDone: false, undoStack: [], doneInSession: 0, totalInitial: extra.length, extraMode: true };
         resetCardTimer();
         showToast('本日の新規上限に達していたため、追加10枚モードで開始します');
         render();
@@ -575,6 +809,9 @@
       queue: queue.slice(1),
       current: queue[0],
       flipped: false,
+      confidence: null,
+      rtMs: null,
+      aloudDone: false,
       undoStack: [],
       doneInSession: 0,
       totalInitial: queue.length,
@@ -589,6 +826,10 @@
     const now = Date.now();
     const nowDate = new Date(now);
     const durMs = getElapsedCardMs();
+    const rtMs = app.study.rtMs || durMs;
+    const conf = app.study.confidence || 2;
+    const mode = app.state.settings.studyMode || 'en2ja';
+    const aloud = app.study.aloudDone ? 1 : 0;
     const card = app.study.current;
     const prevState = app.state.cardStates[card.id]
       ? { ...app.state.cardStates[card.id], lapseDelays: [...(app.state.cardStates[card.id].lapseDelays || [])] }
@@ -598,36 +839,45 @@
     const prevReviewedAt = curState.lastReviewedAt || null;
     const elapsedMs = prevReviewedAt ? Math.max(0, now - prevReviewedAt) : null;
 
-    const { nextState } = computeNextSM2(curState, rating);
+    // Evaluate Response Time x Confidence mastery (ARTS + Hypercorrection Effect)
+    const rtMeta = evaluateRTConfidence(card, rtMs, conf, rating, mode);
+    const { nextState } = computeNextSM2(curState, rating, rtMeta);
 
-    // Per-card memory lifecycle tracking
+    // Per-card memory & RT x Confidence mastery tracking
     nextState.firstSeenAt = curState.firstSeenAt || now;
     nextState.lastReviewedAt = now;
     nextState.totalStudyMs = (curState.totalStudyMs || 0) + durMs;
     nextState.totalReviews = (curState.totalReviews || 0) + 1;
     nextState.lapseDelays = [...(curState.lapseDelays || [])];
+    nextState.lastRTMs = rtMs;
+    nextState.lastConf = conf;
+    nextState.lastQuadrant = rtMeta.quadrant;
+    nextState.masteryScore = Math.max(0, Math.min(100, (curState.masteryScore || 0) + rtMeta.scoreDelta));
+    nextState.autoStreak = rtMeta.quadrant === 'auto' ? (curState.autoStreak || 0) + 1 : 0;
+    if (rtMeta.isHyperErr) {
+      nextState.hyperErrors = (curState.hyperErrors || 0) + 1;
+      nextState.starred = true; // Auto-prioritize high-confidence errors for hypercorrection reinforcement
+    }
 
-    // Milestone 1: Initial graduation (interval >= 1 day, status === 'review')
+    // Milestones: Graduated (1d+), Mid-term (7d+), Long-term (21d+)
     if (nextState.status === 'review' && !nextState.graduatedAt) {
       nextState.graduatedAt = now;
       nextState.studyMsToGrad = nextState.totalStudyMs;
       nextState.elapsedMsToGrad = Math.max(0, now - nextState.firstSeenAt);
       nextState.repsToGrad = nextState.totalReviews;
     }
-    // Milestone 2: Mid-term retention (7d+)
     if (nextState.status === 'review' && nextState.interval >= 7 && !nextState.retained7At) {
       nextState.retained7At = now;
       nextState.studyMsTo7d = nextState.totalStudyMs;
       nextState.elapsedMsTo7d = Math.max(0, now - nextState.firstSeenAt);
     }
-    // Milestone 3: Long-term mastery (21d+)
     if (nextState.status === 'review' && nextState.interval >= 21 && !nextState.masteredAt) {
       nextState.masteredAt = now;
       nextState.studyMsToMaster = nextState.totalStudyMs;
       nextState.elapsedMsToMaster = Math.max(0, now - nextState.firstSeenAt);
     }
 
-    // Forgetting (lapse) detection: previously learned/reviewed card rated "Again" (1)
+    // Forgetting (lapse) detection
     const hadPriorMemory = (curState.status === 'review') || (curState.status === 'learning' && curState.step >= 1) || ((curState.reps || 0) > 0);
     const isLapse = (rating === 1) && hadPriorMemory && (elapsedMs !== null && elapsedMs > 0);
     if (isLapse) {
@@ -641,6 +891,15 @@
       ts: now,
       r: rating,
       dur: durMs,
+      rt: rtMs,
+      cf: conf,
+      sp: rtMeta.speedTier,
+      mq: rtMeta.quadrant,
+      ms: nextState.masteryScore,
+      md: mode,
+      al: aloud,
+      fs: Number((nextState.fsrsS || 0).toFixed(2)),
+      fd: Number((nextState.fsrsD || 5).toFixed(2)),
       ps: curState.status,
       ns: nextState.status,
       ivl: nextState.interval || 0,
@@ -651,7 +910,6 @@
       hol: isHolidayOrWeekend(nowDate) ? 1 : 0
     };
 
-    // Save undo snapshot
     app.study.undoStack.push({
       card,
       prevState,
@@ -676,7 +934,12 @@
     else if (rating === 3) log.good++;
     else log.easy++;
 
-    // Re-insert into current session queue if still learning/relearning
+    if (rtMeta.isHyperErr) {
+      showToast('🔥 高自信エラー検出！超修正効果で記憶定着UP（★優先登録済）');
+    } else if (rtMeta.quadrant === 'auto') {
+      showToast(`🟢 自動化判定（${(rtMs / 1000).toFixed(1)}秒 × 高自信）間隔最適化！`);
+    }
+
     if (nextState.status === 'learning' || nextState.status === 'relearning') {
       const pos = rating === 1 ? Math.min(2, app.study.queue.length) : Math.min(6, app.study.queue.length);
       app.study.queue.splice(pos, 0, card);
@@ -686,6 +949,9 @@
 
     app.study.current = app.study.queue.shift() || null;
     app.study.flipped = false;
+    app.study.confidence = null;
+    app.study.rtMs = null;
+    app.study.aloudDone = false;
     stopSpeech();
     resetCardTimer();
     scheduleSave();
@@ -718,6 +984,9 @@
     app.study.current = snap.card;
     app.study.queue = snap.prevQueue;
     app.study.flipped = false;
+    app.study.confidence = null;
+    app.study.rtMs = null;
+    app.study.aloudDone = false;
     app.study.doneInSession = Math.max(0, app.study.doneInSession - 1);
     resetCardTimer();
     scheduleSave();
@@ -791,7 +1060,7 @@
     if (metaTheme) metaTheme.setAttribute('content', isDark ? '#0F1216' : '#0F766E');
   }
 
-  /* ======================== RENDER: TAB 1 ANKI ======================== */
+  /* ======================== RENDER: TAB 1 SRS STUDY ======================== */
   function renderAnkiHome() {
     const log = getTodayLog();
     const streak = calcStreak();
@@ -800,13 +1069,18 @@
     const pct = Math.min(100, Math.round((doneToday / goal) * 100));
     const dashOffset = 150.8 * (1 - pct / 100);
 
-    let masteredTotal = 0;
+    let autoTotal = 0;
     let studiedTotal = 0;
     for (const k in app.state.cardStates) {
       const s = app.state.cardStates[k];
       if (s.status !== 'new') studiedTotal++;
-      if (s.status === 'review' && s.interval >= 21) masteredTotal++;
+      if (getMasteryStage(s).code === 'auto') autoTotal++;
     }
+
+    const fs = computeFourStrands();
+    const schedLabel = (app.state.settings.scheduler || 'fsrs') === 'fsrs'
+      ? `FSRS適応 (目標${Math.round((app.state.settings.targetRetention || 0.9) * 100)}%)`
+      : 'SM-2 + RT補正';
 
     const deckCardHtml = (d) => {
       const c = getDeckCounts(d.id);
@@ -848,8 +1122,8 @@
             <span class="metric-lbl">学習済カード</span>
           </div>
           <div class="metric-item">
-            <span class="metric-val">${masteredTotal.toLocaleString()}</span>
-            <span class="metric-lbl">定着(21日+)</span>
+            <span class="metric-val">${autoTotal.toLocaleString()}</span>
+            <span class="metric-lbl">🟢 自動化</span>
           </div>
         </div>
         <div class="ring-wrap" title="今日の学習目標 ${doneToday}/${goal}">
@@ -862,10 +1136,32 @@
         </div>
       </section>
 
-      <div style="display:flex;gap:6px;align-items:center;font-size:11px;color:var(--text-3);margin:0 2px 10px;">
+      <section class="panel" style="padding:12px 14px;margin-bottom:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+          <span style="font-size:12.5px;font-weight:800;">⚖️ 最短習得 4 Strands（直近7日・理想25%均等）</span>
+          <span class="badge badge-primary">${schedLabel}</span>
+        </div>
+        <div class="strands-grid">
+          ${fs.strands.map((st) => `
+            <div class="strand-card">
+              <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;margin-bottom:4px;">
+                <span>${st.name}</span>
+                <span>${st.pct}%</span>
+              </div>
+              <div class="bar-track" style="height:5px;"><div class="bar-fill" style="width:${Math.min(100, st.pct * 2.5)}%;background:${st.pct >= 18 ? 'var(--good)' : 'var(--primary)'};"></div></div>
+            </div>
+          `).join('')}
+        </div>
+        <div style="font-size:11.5px;color:var(--text-2);margin-top:8px;">
+          💡 <strong>次のおすすめ：</strong>${fs.hasData ? esc(fs.weakest.tip) : 'まずは「全デッキ統合復習（交互学習）」で10枚解いてみましょう'}
+        </div>
+      </section>
+
+      <div style="display:flex;gap:6px;align-items:center;font-size:11px;color:var(--text-3);margin:0 2px 10px;flex-wrap:wrap;">
         <span class="cnt-pill cnt-new" style="font-size:10px;padding:1px 6px;">青=新規</span>
         <span class="cnt-pill cnt-learn" style="font-size:10px;padding:1px 6px;">黄=学習中</span>
         <span class="cnt-pill cnt-due" style="font-size:10px;padding:1px 6px;">緑=復習</span>
+        <span style="margin-left:auto;">交互学習＋回答時間×自信度で自動最適化</span>
       </div>
 
       <div class="deck-list">${coreDecks}</div>
@@ -889,7 +1185,7 @@
         <div class="panel empty-state">
           <div style="font-size:38px;margin-bottom:8px;">✓</div>
           <h3>このセッションを完了しました！</h3>
-          <p style="font-size:13px;margin:6px 0 18px;">「${esc(deck.name)}」の復習が終わりました。学習履歴は自動的に端末内へ保存されています。</p>
+          <p style="font-size:13px;margin:6px 0 18px;">「${esc(deck.name)}」の復習が終わりました。回答時間・自信度・記憶ログはすべて端末内へ保存されています。</p>
           <div class="btn-row" style="justify-content:center;">
             <button class="btn-primary" style="width:auto;padding:12px 24px;" id="btnExitStudy">デッキ一覧へ戻る</button>
           </div>
@@ -899,14 +1195,50 @@
 
     const c = s.current;
     const st = getCardState(c.id);
+    const mode = app.state.settings.studyMode || 'en2ja';
     const isSentence = c.front.length > 26 || c.front.includes(' ');
     const pct = Math.min(100, Math.round((s.doneInSession / Math.max(1, s.totalInitial)) * 100));
+    const mastery = getMasteryStage(st);
+    const estR = computeRetrievability(st);
 
-    const p1 = computeNextSM2(st, 1).label;
-    const p2 = computeNextSM2(st, 2).label;
-    const p3 = computeNextSM2(st, 3).label;
-    const p4 = computeNextSM2(st, 4).label;
+    // Build prompt according to studyMode (en2ja / cloze / ja2en)
+    let frontHtml = `<div class="card-front-word ${isSentence ? 'sentence-mode' : ''}">${esc(c.front)}</div>`;
+    let modeNote = '';
+    if (mode === 'cloze') {
+      const clozeHtml = buildClozePrompt(c);
+      if (clozeHtml) {
+        const shortJa = (c.meaning || '').split('\n')[0];
+        frontHtml = `
+          <div class="card-front-word sentence-mode" style="font-family:var(--font-serif);font-size:18px;margin:14px 0 10px;">${clozeHtml}</div>
+          <div style="font-size:12.5px;color:var(--text-2);background:var(--surface-2);padding:8px 11px;border-radius:9px;">
+            <strong>ヒント：</strong>${esc(shortJa)}
+          </div>
+        `;
+      } else {
+        modeNote = '※このカードは通常形式で表示しています';
+      }
+    } else if (mode === 'ja2en' && !c.front.startsWith('[')) {
+      const shortJa = (c.meaning || '').split('\n')[0];
+      frontHtml = `
+        <div style="font-size:11px;font-weight:800;color:var(--primary);text-align:center;margin-top:6px;">日本語 → 英語を想起（産出トレーニング）</div>
+        <div class="card-front-word sentence-mode" style="text-align:center;margin:12px 0;">${esc(shortJa)}</div>
+      `;
+    }
 
+    // Compute RT x Confidence preview diagnostics when flipped
+    const conf = s.confidence || 2;
+    const rtMs = s.rtMs || 3500;
+    const previewGood = evaluateRTConfidence(c, rtMs, conf, 3, mode);
+    const previewEasy = evaluateRTConfidence(c, rtMs, conf, 4, mode);
+    const previewHard = evaluateRTConfidence(c, rtMs, conf, 2, mode);
+    const previewAgain = evaluateRTConfidence(c, rtMs, conf, 1, mode);
+
+    const p1 = computeNextSM2(st, 1, previewAgain).label;
+    const p2 = computeNextSM2(st, 2, previewHard).label;
+    const p3 = computeNextSM2(st, 3, previewGood).label;
+    const p4 = computeNextSM2(st, 4, previewEasy).label;
+
+    const confLabel = conf === 3 ? '⚡ 自信あり' : conf === 2 ? '🤔 あやふや' : '❓ わからない';
     const deckLabel = DECKS.find((d) => d.id === c.deck)?.name.split('（')[0] || c.deck;
 
     return `
@@ -918,6 +1250,12 @@
         <button class="icon-btn" id="btnUndo" ${s.undoStack.length ? '' : 'disabled style="opacity:.4"'}>戻す</button>
       </div>
 
+      <div class="mode-strip" role="group" aria-label="出題モード">
+        <button class="mode-pill ${mode === 'en2ja' ? 'active' : ''}" data-smode="en2ja">英→日 認識</button>
+        <button class="mode-pill ${mode === 'cloze' ? 'active' : ''}" data-smode="cloze">🧩 文脈穴埋め</button>
+        <button class="mode-pill ${mode === 'ja2en' ? 'active' : ''}" data-smode="ja2en">🔁 日→英 産出</button>
+      </div>
+
       <div class="study-progress-bar">
         <div class="study-progress-fill" style="width:${pct}%"></div>
       </div>
@@ -925,28 +1263,42 @@
       <article class="flashcard" id="flashcardBox">
         <div>
           <div class="card-meta-row">
-            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
               <span class="badge badge-primary">${esc(deckLabel)}</span>
-              ${c.tags ? `<span class="badge badge-muted">${esc(c.tags.replace(',', ' / '))}</span>` : ''}
-              ${st.lapses >= 2 ? `<span class="badge badge-hard">苦手 (${st.lapses})</span>` : ''}
-              <span class="timer-pill" id="liveCardTimer" title="このカードの計測時間">⏱ 0:00</span>
+              ${st.status !== 'new' ? `<span class="badge ${mastery.cls}">${mastery.label} ${mastery.score}</span>` : ''}
+              ${estR !== null ? `<span class="badge badge-muted" title="FSRS予想記憶保持率">R ${Math.round(estR * 100)}%</span>` : ''}
+              <span class="timer-pill" id="liveCardTimer" title="回答時間の計測">⏱ 0:00</span>
             </div>
             <button class="icon-btn ${st.starred ? 'active' : ''}" id="btnStarCur" title="優先リストに登録">
               ${st.starred ? '★' : '☆'}
             </button>
           </div>
 
-          <div class="card-front-word ${isSentence ? 'sentence-mode' : ''}">${esc(c.front)}</div>
+          ${frontHtml}
+          ${modeNote ? `<div style="text-align:center;font-size:11px;color:var(--text-3);">${modeNote}</div>` : ''}
 
-          ${!s.flipped && c.audio && !c.front.startsWith('[') ? `
+          ${!s.flipped && mode === 'en2ja' && c.audio && !c.front.startsWith('[') ? `
             <div class="audio-bar">
               <button class="audio-btn" data-speak="${esc(c.front)}">🔊 単語を発音</button>
             </div>
           ` : ''}
 
           ${s.flipped ? `
+            ${mode !== 'en2ja' ? `<div style="text-align:center;font-size:22px;font-weight:800;color:var(--primary);margin-top:10px;">${esc(c.front)}</div>` : ''}
             ${c.ipa ? `<div class="card-ipa">${esc(c.ipa)}</div>` : ''}
             <hr class="card-divider" />
+
+            <div class="rt-conf-strip">
+              <span><strong>${(rtMs / 1000).toFixed(1)}秒</strong>（${previewGood.speedJp}）× ${confLabel}</span>
+              <span class="badge ${previewGood.badgeCls}">正解時：${previewGood.quadLabel}</span>
+            </div>
+
+            ${conf === 3 ? `
+              <div class="hyper-alert">
+                <strong>💡 高自信チェック：</strong>もし意味・用法がズレていたら迷わず「もう一度」を押してください。高自信エラー直後の修正は最も記憶に定着します（超修正効果）。
+              </div>
+            ` : ''}
+
             <div class="card-meaning">${esc(c.meaning)}</div>
 
             <div class="card-detail-box">
@@ -957,11 +1309,14 @@
 
             <div class="audio-bar">
               ${!c.front.startsWith('[') ? `<button class="audio-btn" data-speak="${esc(c.front)}">🔊 単語</button>` : ''}
-              ${c.audio ? `<button class="audio-btn" data-speak="${esc(c.audio)}">▶ 例文を再生 (${app.state.settings.accent === 'en-GB' ? 'UK' : 'US'})</button>` : ''}
+              ${c.audio ? `<button class="audio-btn" data-speak="${esc(c.audio)}">▶ 例文 (${app.state.settings.accent === 'en-GB' ? 'UK' : 'US'})</button>` : ''}
+              <button class="aloud-btn ${s.aloudDone ? 'checked' : ''}" id="btnToggleAloud" title="声に出して音読すると記憶定着率が上がります（プロダクション効果）">
+                ${s.aloudDone ? '🗣️ 音読済 ✓' : '🗣️ 声に出して音読'}
+              </button>
             </div>
           ` : `
-            <div style="text-align:center;margin-top:32px;font-size:12px;color:var(--text-3);">
-              カードをタップして答えを表示
+            <div style="text-align:center;margin-top:26px;font-size:12px;color:var(--text-3);">
+              頭の中で思い出してから、下の<strong>「自信度」</strong>を選んで答え合わせ
             </div>
           `}
         </div>
@@ -969,7 +1324,12 @@
 
       <div class="study-actions">
         ${!s.flipped ? `
-          <button class="btn-primary" id="btnFlip">答えを表示</button>
+          <div class="conf-prompt">答えを見る前に今の自信度を選択（回答時間も同時確定）</div>
+          <div class="conf-grid">
+            <button class="conf-btn conf-low"  data-flip-conf="1"><span>❓ わからない</span><span class="sub">当てずっぽう</span></button>
+            <button class="conf-btn conf-mid"  data-flip-conf="2"><span>🤔 あやふや</span><span class="sub">たぶん合ってる</span></button>
+            <button class="conf-btn conf-high" data-flip-conf="3"><span>⚡ 自信あり</span><span class="sub">即答できた</span></button>
+          </div>
         ` : `
           <div class="srs-grid">
             <button class="srs-btn srs-again" data-rate="1"><span>もう一度</span><span class="ivl">${p1}</span></button>
@@ -978,7 +1338,7 @@
             <button class="srs-btn srs-easy"  data-rate="4"><span>簡単</span><span class="ivl">${p4}</span></button>
           </div>
           <div style="text-align:center;font-size:11px;color:var(--text-3);margin-top:8px;">
-            左スワイプ=もう一度 ／ 右スワイプ=普通
+            間隔は回答速度(${previewGood.speedJp})×自信度(${confLabel.split(' ')[1]})で自動補正済（×${previewGood.ivlMult}）
           </div>
         `}
       </div>
@@ -1477,6 +1837,19 @@
     const dowNames = ['日', '月', '火', '水', '木', '金', '土'];
     const byDow = dowNames.map((name, idx) => ({ idx, name, count: 0, ok: 0, durSum: 0 }));
 
+    // 3x3 RT x Confidence Matrix (Confidence 3/2/1 x Speed fast/normal/slow) + Production Effect (Aloud vs Silent)
+    const rtConfMatrix = {};
+    for (const cf of [3, 2, 1]) {
+      for (const sp of ['fast', 'normal', 'slow']) {
+        rtConfMatrix[`${cf}_${sp}`] = { total: 0, ok: 0 };
+      }
+    }
+    const aloudStats = {
+      aloud: { count: 0, nextTot: 0, nextOk: 0 },
+      silent: { count: 0, nextTot: 0, nextOk: 0 }
+    };
+    let rtSum = 0, rtCnt = 0, highConfTot = 0, highConfErr = 0, autoEvtCnt = 0;
+
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       const remembered = ev.r >= 2 ? 1 : 0; // rating 1 = Again (forgot), 2/3/4 = recalled
@@ -1493,6 +1866,29 @@
             break;
           }
         }
+      }
+
+      // RT x Confidence tracking
+      const rtVal = ev.rt || ev.dur || 0;
+      if (rtVal > 0) { rtSum += rtVal; rtCnt++; }
+      const cf = ev.cf || null;
+      const sp = ev.sp || (rtVal > 0 ? (rtVal <= 2500 ? 'fast' : rtVal <= 6000 ? 'normal' : 'slow') : null);
+      if (cf && sp && rtConfMatrix[`${cf}_${sp}`]) {
+        rtConfMatrix[`${cf}_${sp}`].total++;
+        rtConfMatrix[`${cf}_${sp}`].ok += remembered;
+      }
+      if (cf === 3) {
+        highConfTot++;
+        if (ev.r === 1) highConfErr++;
+      }
+      if (ev.mq === 'auto') autoEvtCnt++;
+
+      // Production effect (aloud vs silent)
+      const alKey = ev.al ? 'aloud' : 'silent';
+      aloudStats[alKey].count++;
+      if (nextOk !== null) {
+        aloudStats[alKey].nextTot++;
+        aloudStats[alKey].nextOk += nextOk;
       }
 
       const slot = timeSlots.find((s) => s.test(ev.hr)) || timeSlots[0];
@@ -1517,7 +1913,17 @@
       }
     }
 
-    // Reorder dow to Mon..Sun for cleaner Japanese display
+    // Mastery distribution across studied words
+    const masteryCounts = { auto: 0, solid: 0, effort: 0, fragile: 0 };
+    let masteryScoreSum = 0;
+    for (const cid in states) {
+      const st = states[cid];
+      if (!st || st.status === 'new') continue;
+      const m = getMasteryStage(st);
+      if (masteryCounts[m.code] !== undefined) masteryCounts[m.code]++;
+      masteryScoreSum += (st.masteryScore || 0);
+    }
+
     const dowMonFirst = [byDow[1], byDow[2], byDow[3], byDow[4], byDow[5], byDow[6], byDow[0]];
 
     return {
@@ -1540,6 +1946,14 @@
       medianForgetMs: median(lapseDelaysAll),
       minForgetMs: lapseDelaysAll.length ? Math.min(...lapseDelaysAll) : null,
       maxForgetMs: lapseDelaysAll.length ? Math.max(...lapseDelaysAll) : null,
+      avgRTMs: rtCnt ? rtSum / rtCnt : null,
+      highConfTot,
+      highConfErr,
+      autoEvtCnt,
+      rtConfMatrix,
+      aloudStats,
+      masteryCounts,
+      avgMasteryScore: wordRows.length ? Math.round(masteryScoreSum / wordRows.length) : 0,
       curveBuckets,
       timeSlots,
       dayType,
@@ -1554,7 +1968,7 @@
     const pctStr = (ok, tot) => (tot > 0 ? `${Math.round((ok / tot) * 100)}%` : '—');
     const secStr = (durSum, cnt) => (cnt > 0 ? `${(durSum / cnt / 1000).toFixed(1)}秒` : '—');
 
-    // Auto insight sentence (morning vs night + weekday vs holiday)
+    // Auto insight sentence (morning vs night + weekday vs holiday + RT x Confidence)
     const insights = [];
     const morn = a.timeSlots[0];
     const night = a.timeSlots[3];
@@ -1580,19 +1994,21 @@
           : `<strong>平日の方が高保持：</strong>平日（${wdR}%）が休日（${hdR}%）を +${wdR - hdR}pt 上回っています。`);
       }
     }
+    if (a.highConfTot >= 5) {
+      const overconf = Math.round((a.highConfErr / a.highConfTot) * 100);
+      insights.push(`<strong>メタ認知精度：</strong>「自信あり」の正答率は <strong>${100 - overconf}%</strong>（高自信エラー率 ${overconf}%）。`);
+    }
     if (a.medianForgetMs) {
       insights.push(`<strong>忘却半減期（中央値）：</strong>覚えた単語を忘れるまでの典型時間は <strong>${formatDaysHours(a.medianForgetMs)}</strong> です。`);
     }
     const insightHtml = insights.length
       ? `<div class="insight-banner">${insights.join('<br>')}</div>`
-      : `<div class="insight-banner"><strong>記憶研究データ収集中（現在 ${a.eventCount}件）：</strong>朝・夜や平日・休日に復習を重ねると、あなた専用の「覚える時間」「忘れる時間」「最適時間帯」が自動で解析されます。</div>`;
+      : `<div class="insight-banner"><strong>記憶研究データ収集中（現在 ${a.eventCount}件）：</strong>自信度を選んで復習を重ねると、回答時間×自信度の習熟マトリクスや最適時間帯が自動で解析されます。</div>`;
 
-    // Extrapolation: hours per 100 words
     const baseWordMs = a.avgGradStudyMs || a.avgStudyPerStudiedWordMs;
     const per100Hrs = baseWordMs ? `${((baseWordMs * 100) / 3600000).toFixed(1)}時間` : '—';
     const per1000Hrs = baseWordMs ? `${((baseWordMs * 1000) / 3600000).toFixed(1)}時間` : '—';
 
-    // Determine best time slot (with >= 3 samples)
     let bestSlotId = null, bestSlotScore = -1;
     for (const sl of a.timeSlots) {
       if (sl.count >= 3) {
@@ -1601,13 +2017,11 @@
       }
     }
 
-    // Weekday vs Holiday winner
     const wdRate = wd.count ? wd.ok / wd.count : -1;
     const hdRate = hd.count ? hd.ok / hd.count : -1;
     const wdWin = wd.count >= 3 && hd.count >= 3 && wdRate > hdRate;
     const hdWin = wd.count >= 3 && hd.count >= 3 && hdRate > wdRate;
 
-    // Sort per-word memory list
     const sortedWords = [...a.wordRows].sort((x, y) => {
       if (app.labWordSort === 'lapses') return (y.lapses - x.lapses) || (y.studyMs - x.studyMs);
       if (app.labWordSort === 'elapsed') return ((y.elapsedToGrad ?? y.elapsedSinceFirst ?? 0) - (x.elapsedToGrad ?? x.elapsedSinceFirst ?? 0));
@@ -1616,8 +2030,66 @@
     });
     const wordSlice = sortedWords.slice(0, app.labWordLimit);
 
+    // 3x3 RT x Confidence Matrix renderer
+    const confRows = [
+      { cf: 3, lbl: '⚡ 自信あり' },
+      { cf: 2, lbl: '🤔 あやふや' },
+      { cf: 1, lbl: '❓ 不明' }
+    ];
+    const matrixHtml = `
+      <div class="matrix-grid">
+        <div class="matrix-hdr"></div>
+        <div class="matrix-hdr">高速 (≤2.5s)</div>
+        <div class="matrix-hdr">標準 (≤6s)</div>
+        <div class="matrix-hdr">低速 (>6s)</div>
+        ${confRows.map((row) => `
+          <div class="matrix-row-lbl">${row.lbl}</div>
+          ${['fast', 'normal', 'slow'].map((sp) => {
+            const cell = a.rtConfMatrix[`${row.cf}_${sp}`];
+            const p = cell.total ? Math.round((cell.ok / cell.total) * 100) : null;
+            const cls = p === null ? '' : p >= 80 ? 'm-good' : p >= 50 ? 'm-mid' : 'm-bad';
+            return `
+              <div class="matrix-cell ${cls}">
+                <span class="m-pct">${p !== null ? `${p}%` : '—'}</span>
+                <span class="m-cnt">${cell.total}件</span>
+              </div>
+            `;
+          }).join('')}
+        `).join('')}
+      </div>
+    `;
+
+    const highConfAcc = a.highConfTot ? Math.round(((a.highConfTot - a.highConfErr) / a.highConfTot) * 100) : null;
+
     return `
       ${insightHtml}
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">🎯 回答時間(RT) × 自信度 習熟マトリクス</h3>
+          <span class="badge badge-primary">平均習熟 ${a.avgMasteryScore}点</span>
+        </div>
+        <div class="lab-kpi-grid">
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">🟢 自動化（高速×高自信）</span>
+            <span class="lab-kpi-val">${a.masteryCounts.auto}語</span>
+            <span class="lab-kpi-sub">安定 ${a.masteryCounts.solid} ／ 努力 ${a.masteryCounts.effort} ／ 途上 ${a.masteryCounts.fragile}</span>
+          </div>
+          <div class="lab-kpi">
+            <span class="lab-kpi-lbl">平均回答時間 (RT)</span>
+            <span class="lab-kpi-val">${a.avgRTMs ? `${(a.avgRTMs / 1000).toFixed(1)}秒` : '—'}</span>
+            <span class="lab-kpi-sub">高自信正答率：${highConfAcc !== null ? `${highConfAcc}%` : '—'}（過信エラー ${a.highConfErr}回）</span>
+          </div>
+        </div>
+        ${matrixHtml}
+        <div style="font-size:11px;color:var(--text-3);margin-top:8px;line-height:1.5;">
+          <strong>ARTS × 超修正モデル：</strong>高速＋高自信＝自動化(間隔×1.25)、低速想起＝間隔×0.78、低自信正解(勘)＝間隔×0.65、高自信エラー＝優先復習へ自動登録。
+        </div>
+        <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:8px;font-size:12px;flex-wrap:wrap;">
+          <span>🗣️ <strong>音読あり</strong> 翌回定着：<strong>${pctStr(a.aloudStats.aloud.nextOk, a.aloudStats.aloud.nextTot)}</strong> (${a.aloudStats.aloud.count}回)</span>
+          <span>🤫 <strong>黙読</strong> 翌回定着：<strong>${pctStr(a.aloudStats.silent.nextOk, a.aloudStats.silent.nextTot)}</strong> (${a.aloudStats.silent.count}回)</span>
+        </div>
+      </section>
 
       <section class="panel">
         <div class="panel-header">
@@ -1770,20 +2242,24 @@
           <div style="font-size:12.5px;color:var(--text-3);padding:12px 0;text-align:center;">
             まだ学習記録がありません。「復習」タブでカードを1枚解くとここに記録されます。
           </div>
-        ` : wordSlice.map((w) => `
-          <div class="mem-word-row" data-inspect-card="${w.cid}">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(w.front)}</strong>
-              <span class="badge ${w.interval >= 21 ? 'badge-good' : w.graduated ? 'badge-primary' : 'badge-muted'}">${w.interval >= 21 ? `定着 ${w.interval}日` : w.graduated ? `復習 ${w.interval}日` : '学習中'}</span>
+        ` : wordSlice.map((w) => {
+          const stObj = app.state.cardStates[w.cid];
+          const m = getMasteryStage(stObj);
+          return `
+            <div class="mem-word-row" data-inspect-card="${w.cid}">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(w.front)}</strong>
+                <span class="badge ${m.cls}">${m.label} ${m.score}点</span>
+              </div>
+              <div class="slot-stats">
+                <span>実学習 <strong>${formatStudyMs(w.studyMs)}</strong></span>
+                <span>経過 ${w.elapsedToGrad !== null ? `習得まで ${formatDaysHours(w.elapsedToGrad)}` : formatDaysHours(w.elapsedSinceFirst)}</span>
+                <span>復習 ${w.reps}回</span>
+                ${w.lapses > 0 ? `<span style="color:var(--again);">忘却 ${w.lapses}回${w.avgForgetMs ? `（平均 ${formatDaysHours(w.avgForgetMs)}）` : ''}</span>` : ''}
+              </div>
             </div>
-            <div class="slot-stats">
-              <span>実学習 <strong>${formatStudyMs(w.studyMs)}</strong></span>
-              <span>経過 ${w.elapsedToGrad !== null ? `習得まで ${formatDaysHours(w.elapsedToGrad)}` : formatDaysHours(w.elapsedSinceFirst)}</span>
-              <span>復習 ${w.reps}回</span>
-              ${w.lapses > 0 ? `<span style="color:var(--again);">忘却 ${w.lapses}回${w.avgForgetMs ? `（平均 ${formatDaysHours(w.avgForgetMs)}）` : ''}</span>` : ''}
-            </div>
-          </div>
-        `).join('')}
+          `;
+        }).join('')}
         ${sortedWords.length > wordSlice.length ? `
           <button class="btn-secondary" style="width:100%;margin-top:8px;" id="btnMoreLabWords">さらに20語を表示（全${sortedWords.length}語）</button>
         ` : ''}
@@ -1795,12 +2271,26 @@
           <span class="badge badge-muted">Excel / Python対応</span>
         </div>
         <div style="font-size:12px;color:var(--text-2);margin-bottom:10px;line-height:1.55;">
-          全レビューの時系列ログ（時刻・曜日・祝日フラグ・回答秒数・経過時間・忘却有無）や単語別サマリーを CSV で出力して独自に統計分析できます。
+          全レビューの時系列ログ（時刻・曜日・祝日・回答時間RT・自信度・習熟象限・音読有無・FSRS安定性）や単語別サマリーを CSV で出力できます。
         </div>
         <div class="btn-row">
           <button class="btn-primary" style="flex:1;padding:11px 12px;font-size:13px;" id="btnExportEventsCsv">📊 全レビューログ CSV (${a.eventCount}行)</button>
           <button class="btn-secondary" id="btnExportWordsCsv">📄 単語別サマリー CSV</button>
         </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3 class="panel-title">📚 採用している根拠論文（エビデンス）</h3>
+        </div>
+        <ul class="ref-ul" style="font-size:12px;">
+          <li><strong>FSRS / DSRモデル (Ye et al., ACM KDD 2022)：</strong>記憶安定性S・難易度D・想起確率Rから最短復習間隔を算出。</li>
+          <li><strong>ARTS 回答時間適応型シーケンシング (Mettler, Massey & Kellman, 2011/2016)：</strong>正誤に加え回答速度(RT)で記憶強度を判定し間隔を最適化。</li>
+          <li><strong>高自信エラーの超修正効果 (Butterfield & Metcalfe, 2001/2006)：</strong>回答前の自信度申告により過信エラーを検出し修正定着を最大化。</li>
+          <li><strong>Four Strands 理論 (Paul Nation, 2007)：</strong>インプット・形式学習・産出(穴埋め/日→英)・流暢さ(自動化)の4本柱を均衡化。</li>
+          <li><strong>プロダクション効果 (MacLeod et al., 2010)：</strong>黙読より声に出す音読・発話が長期保持を有意に向上。</li>
+          <li><strong>交互学習・望ましい困難 (Kornell & Bjork, 2008)：</strong>複数領域の混合出題と忘却直前の想起が転移学習を加速。</li>
+        </ul>
       </section>
     `;
   }
@@ -1947,6 +2437,21 @@
           <h3 class="panel-title">学習設定</h3>
         </div>
         <div class="setting-row">
+          <div><div class="setting-label">間隔反復アルゴリズム</div><div class="setting-sub">FSRSは忘却曲線(DSR)で復習回数を最小化</div></div>
+          <select class="select-sm" id="setScheduler">
+            <option value="fsrs" ${(s.scheduler || 'fsrs') === 'fsrs' ? 'selected' : ''}>FSRS適応（論文推奨・最短）</option>
+            <option value="sm2" ${s.scheduler === 'sm2' ? 'selected' : ''}>従来SM-2 + RT補正</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">FSRS 目標記憶保持率</div><div class="setting-sub">90%が学習時間と定着率の最効率点</div></div>
+          <select class="select-sm" id="setTargetRetention">
+            <option value="0.85" ${Number(s.targetRetention || 0.9) === 0.85 ? 'selected' : ''}>85%（復習少なめ）</option>
+            <option value="0.9" ${Number(s.targetRetention || 0.9) === 0.9 ? 'selected' : ''}>90%（推奨バランス）</option>
+            <option value="0.95" ${Number(s.targetRetention || 0.9) === 0.95 ? 'selected' : ''}>95%（高定着重視）</option>
+          </select>
+        </div>
+        <div class="setting-row">
           <div><div class="setting-label">1日の新規カード上限</div><div class="setting-sub">毎日新しく覚える枚数</div></div>
           <select class="select-sm" id="setNewLimit">
             ${[10, 20, 30, 50, 100].map((v) => `<option value="${v}" ${s.dailyNewLimit === v ? 'selected' : ''}>${v}枚</option>`).join('')}
@@ -2023,11 +2528,15 @@
 
   function openCardDetailSheet(card) {
     const st = getCardState(card.id);
+    const mastery = getMasteryStage(st);
     const deckName = DECKS.find((d) => d.id === card.deck)?.name || card.deck;
     openSheet(`
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;">
         <div>
-          <span class="badge badge-primary">${esc(deckName.split('（')[0])}</span>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+            <span class="badge badge-primary">${esc(deckName.split('（')[0])}</span>
+            ${st.status !== 'new' ? `<span class="badge ${mastery.cls}">${mastery.label} ${mastery.score}点</span>` : ''}
+          </div>
           <h3 style="margin:6px 0 2px;font-size:21px;font-weight:800;">${esc(card.front)}</h3>
           ${card.ipa ? `<div style="font-family:var(--font-mono);font-size:13px;color:var(--primary);">${esc(card.ipa)}</div>` : ''}
         </div>
@@ -2039,6 +2548,9 @@
         ${card.phonetics ? `<div><strong>音声変化：</strong>${esc(card.phonetics)}</div>` : ''}
         ${card.procedure ? `<div><strong>聴解手順：</strong>${esc(card.procedure)}</div>` : ''}
         <div><strong>学習状況：</strong>${st.status === 'new' ? '未学習' : `${st.status} / 間隔 ${st.interval}日 / 復習 ${st.totalReviews || st.reps}回`}</div>
+        ${st.status !== 'new' ? `
+          <div><strong>習熟＆FSRS：</strong>${mastery.label}（${mastery.score}点）${st.lastRTMs ? ` ／ 直近RT ${(st.lastRTMs / 1000).toFixed(1)}秒` : ''}${st.fsrsS ? ` ／ 安定性S ${Number(st.fsrsS).toFixed(1)}日・難易度D ${Number(st.fsrsD || 5).toFixed(1)}` : ''}${st.hyperErrors ? ` ／ 高自信エラー ${st.hyperErrors}回` : ''}</div>
+        ` : ''}
         ${st.firstSeenAt ? `
           <div style="border-top:1px dashed var(--border-strong);padding-top:6px;margin-top:2px;">
             <strong>記憶ログ：</strong>
@@ -2189,7 +2701,13 @@
       return;
     }
     const dowJp = ['日', '月', '火', '水', '木', '金', '土'];
-    const header = ['timestamp_iso', 'local_date', 'hour', 'time_band', 'weekday', 'is_holiday', 'card_id', 'word', 'deck', 'rating', 'recalled', 'study_sec', 'elapsed_hours', 'is_lapse', 'prev_status', 'next_status', 'next_interval_days'];
+    const header = [
+      'timestamp_iso', 'local_date', 'hour', 'time_band', 'weekday', 'is_holiday',
+      'card_id', 'word', 'deck', 'rating', 'recalled', 'study_sec', 'rt_sec',
+      'confidence', 'speed_tier', 'mastery_quadrant', 'mastery_score', 'study_mode', 'aloud',
+      'elapsed_hours', 'is_lapse', 'prev_status', 'next_status', 'next_interval_days',
+      'fsrs_stability', 'fsrs_difficulty'
+    ];
     const rows = [header.join(',')];
     for (const ev of events) {
       const d = new Date(ev.ts);
@@ -2209,11 +2727,20 @@
         ev.r,
         ev.r >= 2 ? 1 : 0,
         ((ev.dur || 0) / 1000).toFixed(2),
+        ev.rt ? (ev.rt / 1000).toFixed(2) : '',
+        ev.cf ?? '',
+        ev.sp || '',
+        ev.mq || '',
+        ev.ms ?? '',
+        ev.md || 'en2ja',
+        ev.al ? 1 : 0,
         ev.el !== null && ev.el !== undefined ? (ev.el / 3600000).toFixed(2) : '',
         ev.lp ? 1 : 0,
         ev.ps || '',
         ev.ns || '',
-        ev.ivl ?? ''
+        ev.ivl ?? '',
+        ev.fs ?? '',
+        ev.fd ?? ''
       ].map(csvCell).join(','));
     }
     await shareOrDownloadFile('\uFEFF' + rows.join('\r\n'), `lexideck-review-log-${todayStr()}.csv`, 'text/csv;charset=utf-8', 'LexiDeck 記憶研究レビューログCSV');
@@ -2225,23 +2752,36 @@
       showToast('まだ出力できる単語ログがありません');
       return;
     }
-    const header = ['card_id', 'word', 'deck', 'status', 'interval_days', 'total_reviews', 'total_study_sec', 'total_study_hours', 'hours_to_graduate', 'days_to_graduate', 'lapses', 'avg_forget_hours', 'avg_forget_days'];
+    const header = [
+      'card_id', 'word', 'deck', 'status', 'mastery_stage', 'mastery_score',
+      'interval_days', 'total_reviews', 'total_study_sec', 'total_study_hours',
+      'last_rt_sec', 'hours_to_graduate', 'days_to_graduate', 'lapses', 'hyper_errors',
+      'avg_forget_hours', 'avg_forget_days', 'fsrs_stability', 'fsrs_difficulty'
+    ];
     const rows = [header.join(',')];
     for (const w of a.wordRows) {
+      const st = app.state.cardStates[w.cid] || {};
+      const m = getMasteryStage(st);
       rows.push([
         w.cid,
         w.front,
         w.deck,
         w.status,
+        m.code,
+        m.score,
         w.interval,
         w.reps,
         (w.studyMs / 1000).toFixed(1),
         (w.studyMs / 3600000).toFixed(4),
+        st.lastRTMs ? (st.lastRTMs / 1000).toFixed(2) : '',
         w.elapsedToGrad !== null ? (w.elapsedToGrad / 3600000).toFixed(2) : '',
         w.elapsedToGrad !== null ? (w.elapsedToGrad / DAY_MS).toFixed(2) : '',
         w.lapses,
+        st.hyperErrors || 0,
         w.avgForgetMs !== null ? (w.avgForgetMs / 3600000).toFixed(2) : '',
-        w.avgForgetMs !== null ? (w.avgForgetMs / DAY_MS).toFixed(2) : ''
+        w.avgForgetMs !== null ? (w.avgForgetMs / DAY_MS).toFixed(2) : '',
+        st.fsrsS ? Number(st.fsrsS).toFixed(2) : '',
+        st.fsrsD ? Number(st.fsrsD).toFixed(2) : ''
       ].map(csvCell).join(','));
     }
     await shareOrDownloadFile('\uFEFF' + rows.join('\r\n'), `lexideck-word-memory-${todayStr()}.csv`, 'text/csv;charset=utf-8', 'LexiDeck 単語別記憶サマリーCSV');
@@ -2332,8 +2872,25 @@
     if ($('#btnStarCur') && app.study?.current) {
       $('#btnStarCur').onclick = () => { toggleStarCard(app.study.current.id); render(); };
     }
-    if ($('#btnFlip')) {
-      $('#btnFlip').onclick = flipCurrentCard;
+    view.querySelectorAll('[data-flip-conf]').forEach((el) => {
+      el.onclick = () => flipCurrentCard(Number(el.dataset.flipConf));
+    });
+    view.querySelectorAll('[data-smode]').forEach((el) => {
+      el.onclick = () => {
+        const nextMode = el.dataset.smode;
+        if (!['en2ja', 'cloze', 'ja2en'].includes(nextMode)) return;
+        app.state.settings.studyMode = nextMode;
+        if (app.study && !app.study.flipped) resetCardTimer();
+        scheduleSave(true);
+        render();
+      };
+    });
+    if ($('#btnToggleAloud') && app.study) {
+      $('#btnToggleAloud').onclick = (e) => {
+        e.stopPropagation();
+        app.study.aloudDone = !app.study.aloudDone;
+        render();
+      };
     }
     const fcBox = $('#flashcardBox');
     if (fcBox && app.study?.current) {
@@ -2351,7 +2908,7 @@
       }, { passive: true });
       fcBox.addEventListener('click', (e) => {
         if (e.target.closest('button')) return;
-        if (!app.study.flipped) flipCurrentCard();
+        if (!app.study.flipped) flipCurrentCard(2);
       });
     }
     view.querySelectorAll('[data-rate]').forEach((el) => {
@@ -2631,6 +3188,22 @@
         };
       };
     }
+    if ($('#setScheduler')) {
+      $('#setScheduler').onchange = (e) => {
+        app.state.settings.scheduler = e.target.value;
+        scheduleSave(true);
+        showToast(e.target.value === 'fsrs' ? 'FSRS適応アルゴリズムに切替ました' : 'SM-2 + RT補正に切替ました');
+        render();
+      };
+    }
+    if ($('#setTargetRetention')) {
+      $('#setTargetRetention').onchange = (e) => {
+        app.state.settings.targetRetention = Number(e.target.value);
+        scheduleSave(true);
+        showToast(`目標記憶保持率を ${Math.round(Number(e.target.value) * 100)}% に設定しました`);
+        render();
+      };
+    }
     if ($('#setNewLimit')) {
       $('#setNewLimit').onchange = (e) => { app.state.settings.dailyNewLimit = Number(e.target.value); scheduleSave(true); showToast('設定を保存しました'); };
     }
@@ -2648,8 +3221,10 @@
     }
   }
 
-  function flipCurrentCard() {
+  function flipCurrentCard(conf = 2) {
     if (!app.study || !app.study.current || app.study.flipped) return;
+    app.study.confidence = [1, 2, 3].includes(conf) ? conf : 2;
+    app.study.rtMs = getElapsedCardMs();
     app.study.flipped = true;
     render();
     if (app.state.settings.autoPlayAudio && app.study.current.audio) {
@@ -2687,7 +3262,8 @@
     window.addEventListener('keydown', (e) => {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
       if (app.tab === 'anki' && app.study && app.study.current) {
-        if (e.code === 'Space') { e.preventDefault(); if (!app.study.flipped) flipCurrentCard(); }
+        if (e.code === 'Space') { e.preventDefault(); if (!app.study.flipped) flipCurrentCard(2); }
+        else if (!app.study.flipped && ['1', '2', '3'].includes(e.key)) flipCurrentCard(Number(e.key));
         else if (app.study.flipped && ['1', '2', '3', '4'].includes(e.key)) rateCurrentCard(Number(e.key));
         else if (e.key.toLowerCase() === 'r' && app.study.current.audio) speakText(app.study.current.audio);
         else if (e.key.toLowerCase() === 'z') undoLastRating();
