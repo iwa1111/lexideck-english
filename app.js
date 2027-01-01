@@ -30,9 +30,18 @@
     autoPlayAudio: false,
     dailyNewLimit: 20,
     dailyGoal: 30,
-    scheduler: 'fsrs',     // fsrs | sm2
-    targetRetention: 0.90, // 0.85 | 0.90 | 0.95
-    studyMode: 'en2ja'     // en2ja | cloze | ja2en
+    scheduler: 'fsrs',       // fsrs | sm2
+    targetRetention: 0.90,   // 0.85 | 0.90 | 0.95
+    studyMode: 'en2ja',      // en2ja | cloze | ja2en
+    voicePreset: 'standard', // standard | asmr_husky | asmr_whisper | soft_female
+    voiceName: '',           // '' = auto female/best voice for preset
+    voicePitch: 0.78,        // husky low female register for ASMR presets (0.65..1.15)
+    voiceVolume: 0.56,       // gentle bedtime volume for ASMR presets (0.2..1.0)
+    asmrAmbience: 'breath',  // off | breath | rain | brown | warm
+    asmrAmbienceVol: 0.26,   // 0.05..0.60
+    sleepTimerMin: 15,       // 0 | 5 | 10 | 15 | 30
+    sleepMode: 'en_repeat',  // en_repeat | en_ja_en | en_chunk
+    sleepSource: 'today'     // today | priority | reading | band1
   };
 
   /* ======================== APP STATE ======================== */
@@ -72,10 +81,26 @@
     readingLevel: 'すべて',
     readingCat: 'すべて',
     activeReadingId: null,
-    readingShowSlash: false,
-    readingShowNote: false,
+    readingShowRuby: true,
+    readingShowSlash: true,
+    readingShowNote: true,
+    readingFocusMode: false,
+    readingFocusIdx: 0,
+    readingPrelearnOpen: true,
+    readingClearedWords: new Set(),
     readingEvidence: null, // "docIdx-sentIdx"
     speakingKey: null,
+    speechSeqId: 0,
+
+    sleepPlayer: {
+      open: false,
+      playing: false,
+      idx: 0,
+      list: [],
+      timerEndAt: 0,
+      timerIntervalId: null,
+      wakeLock: null
+    },
 
     browseQuery: '',
     browseDeck: 'all',
@@ -1002,49 +1027,485 @@
     showToast(st.starred ? '★ 優先・苦手リストに追加しました' : '優先リストから解除しました');
   }
 
-  /* ======================== WEB SPEECH API (iPhone Safari Friendly) ======================== */
-  function stopSpeech() {
+  /* ======================== ASMR WEB AUDIO & HUSKY WHISPER SPEECH ENGINE ======================== */
+  const VOICE_PRESETS = {
+    standard:     { id: 'standard',     label: '🔊 標準クリア',       desc: '昼間学習向けの明瞭な発音' },
+    asmr_husky:   { id: 'asmr_husky',   label: '🌙 女性ハスキー囁き', desc: '低めトーン×ゆっくり×微細な囁きエア（ASMR）' },
+    asmr_whisper: { id: 'asmr_whisper', label: '🍃 極柔ウィスパー',   desc: '超スロー×小音量×長めの呼吸ポーズ（入眠用）' },
+    soft_female:  { id: 'soft_female',  label: '🎀 柔らか女性ボイス', desc: '環境音なし・落ち着いた低め女性トーン' }
+  };
+
+  const AMBIENCE_MODES = [
+    { id: 'breath', label: '🌬️ 囁きエア' },
+    { id: 'rain',   label: '🌧️ 静かな雨音' },
+    { id: 'brown',  label: '🌊 ブラウンノイズ' },
+    { id: 'warm',   label: '✨ 夜パッド' },
+    { id: 'off',    label: '🔇 なし' }
+  ];
+
+  // Ranked natural female English voices across mobile and desktop speech engines
+  const FEMALE_VOICE_RANK = [
+    'ava', 'zoe', 'serena', 'moira', 'fiona', 'tessa', 'stephanie',
+    'samantha', 'karen', 'martha', 'allison', 'susan', 'nicky',
+    'shelley', 'sandy', 'flo', 'jenny', 'aria', 'sonia', 'libby',
+    'google uk english female', 'google us english', 'zira', 'victoria', 'kate'
+  ];
+  const MALE_VOICE_RE = /\b(daniel|alex|fred|ralph|albert|junior|aaron|arthur|oliver|gordon|rishi|david|mark|george|ryan|guy|male)\b/i;
+
+  const asmrAudio = {
+    ctx: null,
+    masterGain: null,
+    nodes: [],
+    activeMode: null,
+    tempOwned: false,
+    baseVol: 0.25,
+
+    ensureCtx() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!this.ctx) this.ctx = new AC();
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      return this.ctx;
+    },
+
+    makeNoiseBuffer(ctx, type) {
+      const sr = ctx.sampleRate;
+      const len = sr * 3;
+      const buf = ctx.createBuffer(2, len, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const out = buf.getChannelData(ch);
+        let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, last = 0;
+        for (let i = 0; i < len; i++) {
+          const w = Math.random() * 2 - 1;
+          if (type === 'brown') {
+            last = (last + 0.02 * w) / 1.02;
+            out[i] = last * 3.2;
+          } else {
+            // Paul Kellet pink noise approximation
+            b0 = 0.99886 * b0 + w * 0.0555179;
+            b1 = 0.99332 * b1 + w * 0.0750759;
+            b2 = 0.96900 * b2 + w * 0.1538520;
+            b3 = 0.86650 * b3 + w * 0.3104856;
+            b4 = 0.55000 * b4 + w * 0.5329522;
+            b5 = -0.7616 * b5 - w * 0.0168980;
+            out[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.055;
+            b6 = w * 0.115926;
+          }
+          // Smooth crossfade at loop edges to avoid clicks
+          if (i < 2400) out[i] *= i / 2400;
+          else if (i > len - 2400) out[i] *= (len - i) / 2400;
+        }
+      }
+      return buf;
+    },
+
+    start(mode, vol = 0.26, isTemp = false) {
+      if (!mode || mode === 'off') { this.stop(0.3); return; }
+      const ctx = this.ensureCtx();
+      if (!ctx) return;
+      if (this.activeMode === mode && this.masterGain) {
+        this.baseVol = vol;
+        if (!isTemp) this.tempOwned = false;
+        this.setVolume(vol);
+        return;
+      }
+      this.stopNow();
+      this.activeMode = mode;
+      this.tempOwned = isTemp;
+      this.baseVol = vol;
+
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(0.0001, ctx.currentTime);
+      master.gain.linearRampToValueAtTime(Math.max(0.01, vol * 0.35), ctx.currentTime + 0.7);
+      master.connect(ctx.destination);
+      this.masterGain = master;
+      this.nodes = [];
+
+      if (mode === 'warm') {
+        const freqs = [174, 261.63, 329.63];
+        const lpf = ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.value = 460;
+        lpf.connect(master);
+        freqs.forEach((f, idx) => {
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = f;
+          g.gain.value = idx === 0 ? 0.22 : 0.11;
+          osc.connect(g).connect(lpf);
+          osc.start();
+          this.nodes.push(osc);
+        });
+        // Slow calming breathing LFO
+        const lfo = ctx.createOscillator();
+        const lfoG = ctx.createGain();
+        lfo.frequency.value = 0.12;
+        lfoG.gain.value = 0.03;
+        lfo.connect(lfoG).connect(master.gain);
+        lfo.start();
+        this.nodes.push(lfo);
+      } else {
+        const src = ctx.createBufferSource();
+        src.buffer = this.makeNoiseBuffer(ctx, mode === 'brown' ? 'brown' : 'pink');
+        src.loop = true;
+
+        if (mode === 'breath') {
+          // Close-mic ASMR breath-air texture: warm whisper band + slow breathing swell
+          const bp = ctx.createBiquadFilter();
+          bp.type = 'bandpass';
+          bp.frequency.value = 1850;
+          bp.Q.value = 0.75;
+          const lp = ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 3400;
+          src.connect(bp).connect(lp).connect(master);
+
+          const lfo = ctx.createOscillator();
+          const lfoG = ctx.createGain();
+          lfo.frequency.value = 0.16;
+          lfoG.gain.value = Math.max(0.005, vol * 0.07);
+          lfo.connect(lfoG).connect(master.gain);
+          lfo.start();
+          this.nodes.push(lfo);
+        } else if (mode === 'rain') {
+          const lp = ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 1500;
+          const hs = ctx.createBiquadFilter();
+          hs.type = 'highshelf';
+          hs.frequency.value = 2800;
+          hs.gain.value = -5;
+          src.connect(lp).connect(hs).connect(master);
+        } else {
+          // Deep brown noise
+          const lp = ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 340;
+          src.connect(lp).connect(master);
+        }
+        src.start();
+        this.nodes.push(src);
+      }
+    },
+
+    setVolume(vol) {
+      this.baseVol = vol;
+      if (this.ctx && this.masterGain) {
+        try {
+          this.masterGain.gain.setTargetAtTime(Math.max(0.001, vol * 0.35), this.ctx.currentTime, 0.25);
+        } catch (_) {}
+      }
+    },
+
+    pulseBreath(speaking) {
+      if (!this.ctx || !this.masterGain || this.activeMode !== 'breath') return;
+      const target = this.baseVol * (speaking ? 0.44 : 0.28);
+      try {
+        this.masterGain.gain.setTargetAtTime(Math.max(0.001, target), this.ctx.currentTime, 0.18);
+      } catch (_) {}
+    },
+
+    stopNow() {
+      for (const n of this.nodes) {
+        try { n.stop(); } catch (_) {}
+        try { n.disconnect(); } catch (_) {}
+      }
+      this.nodes = [];
+      if (this.masterGain) {
+        try { this.masterGain.disconnect(); } catch (_) {}
+        this.masterGain = null;
+      }
+      this.activeMode = null;
+      this.tempOwned = false;
+    },
+
+    stop(fadeSec = 0.5) {
+      if (!this.ctx || !this.masterGain) { this.stopNow(); return; }
+      const g = this.masterGain;
+      const now = this.ctx.currentTime;
+      try {
+        g.gain.cancelScheduledValues(now);
+        g.gain.setValueAtTime(g.gain.value, now);
+        g.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
+      } catch (_) {}
+      setTimeout(() => {
+        if (this.masterGain === g) this.stopNow();
+      }, Math.round(fadeSec * 1000) + 60);
+    }
+  };
+
+  function getEnglishVoices() {
+    if (!('speechSynthesis' in window)) return [];
+    const all = window.speechSynthesis.getVoices() || [];
+    return all.filter((v) => v.lang && v.lang.toLowerCase().startsWith('en'));
+  }
+
+  function pickVoice(lang, preset = null) {
+    if (!('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const p = preset || app.state.settings.voicePreset || 'standard';
+    const isJa = lang.toLowerCase().startsWith('ja');
+
+    if (isJa) {
+      const jaList = voices.filter((v) => v.lang && v.lang.toLowerCase().startsWith('ja'));
+      const jaFemale = jaList.find((v) => /kyoko|o-ren|haruka|nanami|google 日本語|enhanced|premium/i.test(v.name));
+      return jaFemale || jaList[0] || null;
+    }
+
+    // Respect explicit user-selected English voice
+    const chosenName = app.state.settings.voiceName;
+    if (chosenName) {
+      const hit = voices.find((v) => v.name === chosenName);
+      if (hit) return hit;
+    }
+
+    const target = lang.toLowerCase();
+    const enAll = voices.filter((v) => v.lang && v.lang.toLowerCase().startsWith('en'));
+    const exact = enAll.filter((v) => v.lang.toLowerCase().replace('_', '-') === target);
+    const pool = exact.length ? exact : enAll;
+
+    // For ASMR / soft female presets, strongly prefer warm natural female voices
+    if (p === 'asmr_husky' || p === 'asmr_whisper' || p === 'soft_female') {
+      // First check exact locale pool, then any English female voice
+      for (const searchPool of [exact, enAll]) {
+        for (const nameKey of FEMALE_VOICE_RANK) {
+          const enhanced = searchPool.find((v) => v.name.toLowerCase().includes(nameKey) && /premium|enhanced/i.test(v.name));
+          if (enhanced) return enhanced;
+        }
+        for (const nameKey of FEMALE_VOICE_RANK) {
+          const found = searchPool.find((v) => v.name.toLowerCase().includes(nameKey));
+          if (found) return found;
+        }
+        const nonMale = searchPool.find((v) => !MALE_VOICE_RE.test(v.name));
+        if (nonMale) return nonMale;
+      }
+    }
+
+    const preferred = pool.find((v) => /ava|zoe|samantha|serena|moira|daniel|karen|martha|enhanced|premium/i.test(v.name));
+    return preferred || pool[0] || null;
+  }
+
+  function getActiveProsody(lang = null, volScale = 1.0) {
+    const s = app.state.settings;
+    const preset = s.voicePreset || 'standard';
+    const baseRate = Number(s.speechRate || 0.95);
+    const basePitch = Number(s.voicePitch ?? 0.78);
+    const baseVol = Number(s.voiceVolume ?? 0.56);
+    const isJa = (lang || '').toLowerCase().startsWith('ja');
+
+    if (preset === 'asmr_husky') {
+      return {
+        preset,
+        rate: isJa ? 0.85 : Math.max(0.62, Math.min(0.84, baseRate * 0.80)),
+        pitch: Math.max(0.65, Math.min(1.15, basePitch)),
+        volume: Math.max(0.05, Math.min(1.0, baseVol * volScale)),
+        pauseMs: 260,
+        useAmbience: true
+      };
+    }
+    if (preset === 'asmr_whisper') {
+      return {
+        preset,
+        rate: isJa ? 0.78 : Math.max(0.58, Math.min(0.74, baseRate * 0.72)),
+        pitch: Math.max(0.68, Math.min(1.15, basePitch + 0.08)),
+        volume: Math.max(0.05, Math.min(1.0, baseVol * 0.80 * volScale)),
+        pauseMs: 420,
+        useAmbience: true
+      };
+    }
+    if (preset === 'soft_female') {
+      return {
+        preset,
+        rate: Math.max(0.72, Math.min(0.92, baseRate * 0.90)),
+        pitch: 0.90,
+        volume: Math.max(0.1, Math.min(1.0, 0.82 * volScale)),
+        pauseMs: 0,
+        useAmbience: false
+      };
+    }
+    return {
+      preset: 'standard',
+      rate: baseRate,
+      pitch: 1.0,
+      volume: Math.max(0.1, Math.min(1.0, 1.0 * volScale)),
+      pauseMs: 0,
+      useAmbience: false
+    };
+  }
+
+  function stopSpeech(keepAmbience = false) {
+    app.speechSeqId++;
     if ('speechSynthesis' in window) {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
     app.speakingKey = null;
+    if (!keepAmbience && !app.sleepPlayer.playing && asmrAudio.tempOwned) {
+      asmrAudio.stop(0.45);
+    }
   }
 
-  function pickVoice(lang) {
-    if (!('speechSynthesis' in window)) return null;
-    const voices = window.speechSynthesis.getVoices() || [];
-    const target = lang.toLowerCase();
-    // Prefer high-quality native English voices
-    const exact = voices.filter((v) => v.lang && v.lang.toLowerCase().replace('_', '-') === target);
-    const preferred = exact.find((v) => /samantha|daniel|alex|martha|karen|enhanced|premium/i.test(v.name));
-    if (preferred) return preferred;
-    if (exact.length) return exact[0];
-    return voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('en')) || null;
+  function splitIntoBreathPhrases(text) {
+    // Split on punctuation for calm ASMR whisper pacing
+    const parts = String(text || '').split(/(?<=[,;:.!?—])\s+/).map((x) => x.trim()).filter(Boolean);
+    return parts.length ? parts : [String(text || '').trim()];
   }
 
-  function speakText(text, key = null, onEnd = null) {
+  function speakText(text, key = null, onEnd = null, opts = {}) {
     if (!('speechSynthesis' in window)) {
       showToast('このブラウザは音声読み上げに未対応です');
       return;
     }
-    stopSpeech();
     const clean = String(text || '').trim();
-    if (!clean) return;
-    const utter = new SpeechSynthesisUtterance(clean);
-    const lang = app.state.settings.accent || 'en-US';
-    utter.lang = lang;
-    utter.rate = Number(app.state.settings.speechRate || 0.95);
-    const voice = pickVoice(lang);
-    if (voice) utter.voice = voice;
+    if (!clean) { if (onEnd) onEnd(); return; }
+
+    const keepAmb = Boolean(opts.keepAmbience || app.sleepPlayer.playing);
+    stopSpeech(keepAmb);
+    const seq = app.speechSeqId;
+    const lang = opts.lang || app.state.settings.accent || 'en-US';
+    const prosody = getActiveProsody(lang, opts.volScale ?? 1.0);
+    const voice = pickVoice(lang, prosody.preset);
+    const phrases = (prosody.pauseMs > 0 && !opts.noSplit && clean.length > 28)
+      ? splitIntoBreathPhrases(clean)
+      : [clean];
+
+    // Gently engage ASMR breath/ambience bed when an ASMR preset is selected
+    const ambMode = app.state.settings.asmrAmbience || 'breath';
+    if (prosody.useAmbience && ambMode !== 'off' && !app.sleepPlayer.playing) {
+      asmrAudio.start(ambMode, Number(app.state.settings.asmrAmbienceVol ?? 0.26), true);
+    }
+
     app.speakingKey = key;
-    utter.onend = () => {
+    let idx = 0;
+
+    const finish = () => {
+      if (seq !== app.speechSeqId) return;
       if (app.speakingKey === key) app.speakingKey = null;
+      asmrAudio.pulseBreath(false);
+      if (!keepAmb && !app.sleepPlayer.playing && asmrAudio.tempOwned) {
+        asmrAudio.stop(0.6);
+      }
       if (onEnd) onEnd();
     };
-    utter.onerror = () => {
-      if (app.speakingKey === key) app.speakingKey = null;
+
+    const nextPhrase = () => {
+      if (seq !== app.speechSeqId) return;
+      if (idx >= phrases.length) { finish(); return; }
+      const part = phrases[idx++];
+      const utter = new SpeechSynthesisUtterance(part);
+      utter.lang = lang;
+      utter.rate = opts.rate ?? prosody.rate;
+      utter.pitch = opts.pitch ?? prosody.pitch;
+      utter.volume = prosody.volume;
+      if (voice) utter.voice = voice;
+      utter.onstart = () => asmrAudio.pulseBreath(true);
+      utter.onend = () => {
+        if (seq !== app.speechSeqId) return;
+        asmrAudio.pulseBreath(false);
+        if (idx < phrases.length && prosody.pauseMs > 0) {
+          setTimeout(nextPhrase, prosody.pauseMs);
+        } else {
+          nextPhrase();
+        }
+      };
+      utter.onerror = () => finish();
+      window.speechSynthesis.speak(utter);
     };
-    window.speechSynthesis.speak(utter);
+
+    nextPhrase();
+  }
+
+  // Hijikata (2005): Speak chunks with deliberate cognitive-integration pauses between chunks
+  function speakChunksWithPauses(chunksStr, key = null, onEnd = null, pauseMs = 560) {
+    if (!('speechSynthesis' in window)) {
+      showToast('このブラウザは音声読み上げに未対応です');
+      return;
+    }
+    const parts = String(chunksStr || '')
+      .split(/\s*\/\s*/)
+      .map((c) => c.replace(/^\[|\]$/g, '').trim())
+      .filter(Boolean);
+    if (!parts.length) { if (onEnd) onEnd(); return; }
+
+    stopSpeech(app.sleepPlayer.playing);
+    const seq = app.speechSeqId;
+    const lang = app.state.settings.accent || 'en-US';
+    const prosody = getActiveProsody(lang, 1.0);
+    const voice = pickVoice(lang, prosody.preset);
+    app.speakingKey = key;
+    let idx = 0;
+
+    const next = () => {
+      if (seq !== app.speechSeqId) return;
+      if (idx >= parts.length) {
+        if (app.speakingKey === key) app.speakingKey = null;
+        if (onEnd) onEnd();
+        return;
+      }
+      const utter = new SpeechSynthesisUtterance(parts[idx++]);
+      utter.lang = lang;
+      utter.rate = Math.min(prosody.rate, 0.90);
+      utter.pitch = prosody.pitch;
+      utter.volume = prosody.volume;
+      if (voice) utter.voice = voice;
+      utter.onend = () => {
+        if (seq !== app.speechSeqId) return;
+        if (idx < parts.length) setTimeout(next, pauseMs);
+        else next();
+      };
+      utter.onerror = () => {
+        if (app.speakingKey === key) app.speakingKey = null;
+        if (onEnd) onEnd();
+      };
+      window.speechSynthesis.speak(utter);
+    };
+    next();
+  }
+
+  // Chang & Millett (2015): Assisted Reading (Listening-While-Reading with live sentence highlight)
+  function playReadingSequentially(passage, startIdx = 0) {
+    const flat = [];
+    passage.docs.forEach((doc, dIdx) => {
+      doc.sentences.forEach((s, sIdx) => {
+        flat.push({ dIdx, sIdx, skey: `${dIdx}-${sIdx}`, fullKey: `r-${passage.id}-${dIdx}-${sIdx}`, s });
+      });
+    });
+    if (!flat.length) return;
+    let cur = Math.max(0, Math.min(startIdx, flat.length - 1));
+    const runId = app.speechSeqId + 1;
+
+    const step = () => {
+      if (cur >= flat.length || app.activeReadingId !== passage.id) {
+        app.speakingKey = null;
+        render();
+        return;
+      }
+      const item = flat[cur];
+      if (app.readingFocusMode) app.readingFocusIdx = cur;
+      app.speakingKey = item.fullKey;
+      render();
+      const el = document.getElementById(`sent-${item.skey}`);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+      speakText(item.s.en, item.fullKey, () => {
+        if (app.activeReadingId !== passage.id) return;
+        cur++;
+        if (cur < flat.length) {
+          const pause = app.state.settings.voicePreset.startsWith('asmr') ? 680 : 420;
+          const expectSeq = app.speechSeqId;
+          setTimeout(() => {
+            if (app.speechSeqId === expectSeq) step();
+          }, pause);
+        } else {
+          app.speakingKey = null;
+          render();
+          showToast('音声同時読みが完了しました');
+        }
+      }, { keepAmbience: app.state.settings.voicePreset.startsWith('asmr') });
+    };
+    if (runId) step();
   }
 
   /* ======================== THEME ======================== */
@@ -1056,6 +1517,12 @@
     if (btn) btn.textContent = isDark ? '☀' : '☾';
     const accBtn = $('#btnAccent');
     if (accBtn) accBtn.textContent = app.state.settings.accent === 'en-GB' ? 'UK' : 'US';
+    const asmrBtn = $('#btnSleepAsmr');
+    if (asmrBtn) {
+      const isAsmr = (app.state.settings.voicePreset || 'standard').startsWith('asmr') || app.sleepPlayer.playing;
+      asmrBtn.classList.toggle('asmr-on', isAsmr);
+      asmrBtn.textContent = isAsmr ? '🌙' : '🎧';
+    }
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) metaTheme.setAttribute('content', isDark ? '#0F1216' : '#0F766E');
   }
@@ -1472,13 +1939,131 @@
     `;
   }
 
-  /* ======================== RENDER: TAB 3 READING ======================== */
-  function tokenizeSentence(text) {
-    // Split into words and punctuation while preserving spacing
+  /* ======================== RENDER: TAB 3 READING (VOCAB & GRAMMAR WALL-BREAKER) ======================== */
+  const CORE_BASIC_WORDS = new Set([
+    'a','an','the','and','or','but','so','if','as','at','by','for','from','in','into','of','off','on','onto','out','over','to','up','with','about','after','before','under','near','next','then','than','that','this','these','those',
+    'i','you','he','she','it','we','they','me','him','her','us','them','my','your','his','its','our','their','mine','yours','who','what','when','where','why','how','which',
+    'be','am','is','are','was','were','been','being','have','has','had','do','does','did','will','would','can','could','may','might','must','shall','should','not','no','yes',
+    'all','any','both','each','every','few','many','more','most','much','other','some','such','only','own','same','too','very','just','now','also','here','there','well','still','back','even','new','old','good','bad','big','small','long','short','high','low','first','last','one','two','three','four','five','six','seven','eight','nine','ten','twenty','thirty','forty','fifty','hundred',
+    'go','get','make','take','see','come','think','look','want','give','use','find','tell','ask','work','seem','feel','try','leave','call','keep','let','begin','help','talk','turn','start','show','hear','play','run','move','live','read','write','sit','walk','drink','eat','open','close','sleep','wake','check','enjoy','smile','choose','finish','stay','need','know','say','said','went','got','made','took','came','saw','knew','chose','asked','walked','smiled','opened','checked','enjoyed',
+    'day','time','year','week','month','hour','minute','minutes','morning','afternoon','evening','night','noon','today','sunday','monday','tuesday','wednesday','thursday','friday','saturday',
+    'people','man','woman','friend','room','home','house','desk','window','water','coffee','phone','book','word','words','way','part','list','plan','task','tasks','work','life','mind','body','light','air','music','cup','glass','seat','drink','news','email','emails','team','clerk','cafe','station'
+  ]);
+
+  const GRAMMAR_CUES = new Set([
+    'however','although','though','because','since','unless','until','while','whereas','whether','instead','therefore','moreover','furthermore','nevertheless','otherwise','provided','prior','before','after','during','without','within','through','between','against','despite','which','whose','whom','whereby'
+  ]);
+
+  function extractShortGloss(meaning) {
+    if (!meaning) return '';
+    let s = String(meaning).split('\n')[0];
+    s = s.replace(/^(意味|訳|解説|構造|語法|コア|ポイント|用法)\s*[:：]\s*/i, '');
+    s = s.replace(/【[^】]*】/g, '').replace(/\([^)]*\)|（[^）]*）/g, '').trim();
+    const first = s.split(/[、,・;；。\/／]/)[0].trim();
+    return first.length > 7 ? first.slice(0, 7) + '…' : first;
+  }
+
+  function isWordMasteredByUser(rawWord, card) {
+    const lw = rawWord.toLowerCase();
+    if (lw.length <= 2 || CORE_BASIC_WORDS.has(lw)) return true;
+    if (app.readingClearedWords.has(lw)) return true;
+    if (!card) return true;
+    const st = app.state.cardStates[card.id];
+    if (!st) return false;
+    return st.status === 'review' || (st.reps || 0) >= 2 || (st.masteryScore || 0) >= 60;
+  }
+
+  // Hu & Nation (2000), Schmitt et al. (2011): Personal Lexical Coverage analyzer (95-98% target)
+  function analyzePassageVocab(p) {
+    let totalTokens = 0;
+    let knownTokens = 0;
+    const unknownMap = new Map();
+
+    for (const doc of p.docs || []) {
+      for (const s of doc.sentences || []) {
+        const words = (s.en || '').match(/[A-Za-z][A-Za-z'-]*/g) || [];
+        for (const w of words) {
+          const lw = w.toLowerCase();
+          totalTokens++;
+          if (lw.length <= 2 || CORE_BASIC_WORDS.has(lw)) {
+            knownTokens++;
+            continue;
+          }
+          const card = lookupWordInDict(w);
+          if (!card || isWordMasteredByUser(w, card)) {
+            knownTokens++;
+          } else {
+            if (!unknownMap.has(card.id)) {
+              unknownMap.set(card.id, {
+                word: w,
+                lw,
+                card,
+                gloss: extractShortGloss(card.meaning)
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const coveragePct = totalTokens ? Math.round((knownTokens / totalTokens) * 100) : 100;
+    return {
+      totalTokens,
+      knownTokens,
+      coveragePct,
+      unknowns: Array.from(unknownMap.values())
+    };
+  }
+
+  // Classify chunk role for visual syntax scaffolding (骨格 vs 接続・条件 vs 修飾)
+  function classifyChunkRole(chunkText, idx) {
+    const clean = chunkText.trim();
+    const firstWord = (clean.replace(/^["'“”(\[]+/, '').split(/\s+/)[0] || '').toLowerCase().replace(/[^a-z]/g, '');
+    if (/^(and|but|or|so|however|although|though|because|when|while|if|unless|whether|provided|before|after|since|which|who|that|instead|therefore|first|second|next|finally)$/i.test(firstWord)
+      || /^after which|^prior to|^as of|^instead of/i.test(clean)) {
+      return { cls: 'chunk-link', tag: '接続・流れ' };
+    }
+    if (/^(in|on|at|to|for|from|with|by|of|through|within|during|without|near|under|over|into|between|among|about)$/i.test(firstWord)) {
+      return { cls: 'chunk-mod', tag: '修飾' };
+    }
+    if (idx === 0 || /\b(is|are|was|were|am|will|must|can|could|should|may|have|has|had|do|does|did|make|makes|take|takes|help|helps|start|starts|feel|feels|keep|keeps|reply|focus|read|wake|walk|walked|asked|chose|reviewed|submit|upload)\b/i.test(clean)) {
+      return { cls: 'chunk-core', tag: '骨格' };
+    }
+    return { cls: 'chunk-mod', tag: '補足' };
+  }
+
+  function renderChunkChips(chunksStr) {
+    const parts = String(chunksStr || '')
+      .split(/\s*\/\s*/)
+      .map((c) => c.replace(/^\[|\]$/g, '').trim())
+      .filter(Boolean);
+    if (!parts.length) return '';
+    return `
+      <div class="chunk-chips">
+        ${parts.map((ck, idx) => {
+          const role = classifyChunkRole(ck, idx);
+          return `<span class="chunk-chip ${role.cls}"><span class="ck-tag">${role.tag}</span><span>${esc(ck)}</span></span>`;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  // Yanagisawa et al. (2020) & Abraham (2008): Smart L1 inline ruby glossing on unmastered words only
+  function tokenizeSentence(text, opts = {}) {
+    const showRuby = Boolean(opts.showRuby);
+    const showGrammar = Boolean(opts.showGrammar);
     return text.split(/([A-Za-z][A-Za-z'-]*)/g).map((part) => {
       if (/^[A-Za-z][A-Za-z'-]*$/.test(part)) {
+        const lw = part.toLowerCase();
         const hit = lookupWordInDict(part);
-        return `<span class="word-tok ${hit ? 'in-dict' : ''}" data-lookup="${esc(part)}">${esc(part)}</span>`;
+        const isCue = showGrammar && GRAMMAR_CUES.has(lw);
+        if (showRuby && hit && !isWordMasteredByUser(part, hit)) {
+          const gloss = extractShortGloss(hit.meaning);
+          if (gloss) {
+            return `<ruby class="word-tok in-dict has-ruby ${isCue ? 'gram-cue' : ''}" data-lookup="${esc(part)}"><rb>${esc(part)}</rb><rt>${esc(gloss)}</rt></ruby>`;
+          }
+        }
+        return `<span class="word-tok ${hit ? 'in-dict' : ''} ${isCue ? 'gram-cue' : ''}" data-lookup="${esc(part)}">${esc(part)}</span>`;
       }
       return esc(part);
     }).join('');
@@ -1491,8 +2076,8 @@
       if (p) return renderReadingDetail(p);
     }
 
-    const levels = ['すべて', '初級', '中級', '上級'];
-    const cats = ['すべて', 'ビジネス実務', 'ダブルパッセージ', '技術・設計仕様', '上級論説'];
+    const levels = ['すべて', '超入門', '初級', '中級', '上級'];
+    const cats = ['すべて', '超入門ストーリー', 'ビジネス実務', 'ダブルパッセージ', '技術・設計仕様', '上級論説'];
 
     const filtered = passages.filter((p) =>
       (app.readingLevel === 'すべて' || p.level === app.readingLevel) &&
@@ -1501,30 +2086,39 @@
 
     const now = Date.now();
     return `
-      <div style="font-size:12px;color:var(--text-3);margin-bottom:8px;">
-        全パッセージで<strong>任意の英単語をタップして即辞書引き＆優先登録</strong>が可能（全6,696語辞書連携）
+      <div class="insight-banner" style="margin-bottom:10px;">
+        <strong>🧱 単語と文法の壁を消す4段階読解（論文準拠）：</strong><br>
+        ① あなたの既知語から<strong>語彙カバー率（目安95〜98%）</strong>を自動診断 → ② 未習得語だけ<strong>自動ルビ</strong>＆事前プレ学習 → ③ <strong>色分けチャンク＆1文集中モード</strong> → ④ <strong>音声同時読み</strong>で負荷ゼロから段階ステップアップ。
+      </div>
+
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button class="btn-secondary" style="flex:1;display:flex;align-items:center;justify-content:center;gap:6px;" id="btnOpenSleepFromReading">
+          🌙 寝る前 ASMR 女性ハスキー囁きリスニング
+        </button>
       </div>
 
       <div class="chip-strip">
-        ${cats.map((c) => `<button class="chip ${app.readingCat === c ? 'active' : ''}" data-rcat="${esc(c)}">${esc(c)}</button>`).join('')}
+        ${levels.map((lv) => `<button class="chip ${app.readingLevel === lv ? 'active' : ''}" data-rlv="${esc(lv)}">${esc(lv)}</button>`).join('')}
       </div>
       <div class="chip-strip" style="margin-top:-2px;">
-        ${levels.map((lv) => `<button class="chip ${app.readingLevel === lv ? 'active' : ''}" data-rlv="${esc(lv)}">${esc(lv)}</button>`).join('')}
+        ${cats.map((c) => `<button class="chip ${app.readingCat === c ? 'active' : ''}" data-rcat="${esc(c)}">${esc(c)}</button>`).join('')}
       </div>
 
       <div class="deck-list">
         ${filtered.map((p) => {
           const rs = app.state.readingStates[p.id];
           const isDue = rs && rs.due && rs.due <= now;
+          const cov = analyzePassageVocab(p);
+          const covCls = cov.coveragePct >= 95 ? 'badge-good' : cov.coveragePct >= 88 ? 'badge-primary' : 'badge-hard';
           const badge = !rs ? `<span class="cnt-pill cnt-new">未読</span>`
             : isDue ? `<span class="cnt-pill cnt-due">再読予定</span>`
             : `<span class="cnt-pill cnt-zero">${rs.bestScore}/${p.questions.length}問正解</span>`;
           return `
-            <button class="deck-card" data-open-reading="${p.id}">
+            <button class="deck-card ${p.level === '超入門' ? 'featured' : ''}" data-open-reading="${p.id}">
               <div class="deck-info">
-                <div style="display:flex;gap:6px;margin-bottom:4px;flex-wrap:wrap;">
-                  <span class="badge badge-primary">${esc(p.category)}</span>
-                  <span class="badge badge-muted">${esc(p.level)}</span>
+                <div style="display:flex;gap:5px;margin-bottom:4px;flex-wrap:wrap;">
+                  <span class="badge ${p.level === '超入門' ? 'badge-good' : 'badge-primary'}">${esc(p.level)}</span>
+                  <span class="badge ${covCls}">語彙 ${cov.coveragePct}%${cov.unknowns.length ? ` (未知${cov.unknowns.length})` : ' ✓'}</span>
                   <span class="badge badge-muted">${p.wordCount}語・約${p.targetMinutes}分</span>
                 </div>
                 <div class="deck-name">${esc(p.title)}</div>
@@ -1540,36 +2134,146 @@
 
   function renderReadingDetail(p) {
     const rs = app.state.readingStates[p.id] || { answers: {}, bestScore: 0, reps: 0, interval: 0, ease: 2.5, status: 'new', due: 0 };
-    const fullAudio = p.docs.map((d) => d.sentences.map((s) => s.en).join(' ')).join(' ');
     const letters = ['A', 'B', 'C', 'D'];
+    const cov = analyzePassageVocab(p);
+    const covOk = cov.coveragePct >= 95;
 
-    const docsHtml = p.docs.map((doc, dIdx) => `
-      <section class="reading-doc">
-        <div class="doc-header">
-          <div class="doc-label">${esc(doc.label)}</div>
-          <div class="doc-meta">${esc(doc.meta)}</div>
-        </div>
-        ${doc.sentences.map((s, sIdx) => {
-          const skey = `${dIdx}-${sIdx}`;
-          const isEv = app.readingEvidence === skey;
-          const isSp = app.speakingKey === `r-${p.id}-${skey}`;
-          return `
-            <div class="sent-block ${isEv ? 'evidence-hit' : ''} ${isSp ? 'speaking' : ''}" id="sent-${skey}">
-              <div class="sent-en">
-                ${tokenizeSentence(s.en)}
-                <button class="icon-btn" style="height:24px;min-width:24px;padding:0 6px;font-size:11px;vertical-align:middle;margin-left:4px;"
-                  data-speak-sent="${esc(s.en)}" data-skey="r-${p.id}-${skey}" title="この1文を再生">🔊</button>
-              </div>
-              ${app.readingShowSlash ? `
-                <div class="sent-slash">${esc(s.chunks)}</div>
-                <div class="sent-ja">${esc(s.ja)}</div>
-              ` : ''}
-              ${app.readingShowNote ? `<div class="sent-note">💡 ${esc(s.note)}</div>` : ''}
+    // Flatten sentences for 1-sentence Focus Mode
+    const flatSents = [];
+    p.docs.forEach((doc, dIdx) => {
+      doc.sentences.forEach((s, sIdx) => {
+        flatSents.push({ doc, dIdx, sIdx, skey: `${dIdx}-${sIdx}`, fullKey: `r-${p.id}-${dIdx}-${sIdx}`, s });
+      });
+    });
+    const fIdx = Math.max(0, Math.min(app.readingFocusIdx, Math.max(0, flatSents.length - 1)));
+    app.readingFocusIdx = fIdx;
+
+    // Determine active scaffold preset
+    const activeScaffold = app.readingFocusMode ? 'focus'
+      : (app.readingShowRuby && app.readingShowSlash) ? 'full'
+      : (!app.readingShowRuby && app.readingShowSlash) ? 'chunk'
+      : (!app.readingShowRuby && !app.readingShowSlash && !app.readingShowNote) ? 'raw'
+      : 'custom';
+
+    // Pre-reading Vocabulary Warm-up panel (Webb 2009 + Hu & Nation 2000)
+    const prelearnHtml = `
+      <section class="coverage-box">
+        <div class="coverage-head">
+          <div>
+            <div style="font-size:12.5px;font-weight:800;">
+              🧱 Step 1：単語の壁チェック（語彙カバー率 <span style="color:${covOk ? 'var(--good)' : 'var(--hard)'};">${cov.coveragePct}%</span>）
             </div>
-          `;
-        }).join('')}
+            <div style="font-size:11px;color:var(--text-3);">
+              ${covOk
+                ? '論文基準（95〜98%）クリア！このままスムーズに読めます'
+                : `目標95%まであと ${Math.max(1, cov.unknowns.length)}語 — 自動ルビONまたは下で30秒プレ確認すると一気に読めます`}
+            </div>
+          </div>
+          ${cov.unknowns.length ? `
+            <button class="mini-pill-btn" id="btnTogglePrelearn">${app.readingPrelearnOpen ? '閉じる ▲' : `未知語 ${cov.unknowns.length}語 ▼`}</button>
+          ` : '<span class="badge badge-good">準備OK</span>'}
+        </div>
+        <div class="bar-track" style="height:6px;">
+          <div class="bar-fill" style="width:${cov.coveragePct}%;background:${covOk ? 'var(--good)' : cov.coveragePct >= 88 ? 'var(--primary)' : 'var(--hard)'};"></div>
+        </div>
+        ${cov.unknowns.length && app.readingPrelearnOpen ? `
+          <div class="prelearn-grid">
+            ${cov.unknowns.slice(0, 12).map((u) => {
+              const st = app.state.cardStates[u.card.id];
+              const isStarred = Boolean(st?.starred);
+              return `
+                <div class="prelearn-chip">
+                  <div class="prelearn-word-row">
+                    <span class="prelearn-word" data-lookup="${esc(u.word)}" style="cursor:pointer;">${esc(u.word)}</span>
+                    <button class="mini-pill-btn" data-speak="${esc(u.word)}" title="発音">🔊</button>
+                  </div>
+                  <div class="prelearn-gloss">${esc(u.gloss || u.card.meaning)}</div>
+                  <div class="prelearn-mini-actions">
+                    <button class="mini-pill-btn" data-clear-word="${esc(u.lw)}" title="この単語を知っているものとしてルビを外す">✓ 知ってる</button>
+                    <button class="mini-pill-btn ${isStarred ? 'active' : ''}" data-star-word="${esc(u.card.id)}">${isStarred ? '★ 済' : '☆ 優先'}</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          ${cov.unknowns.length > 12 ? `<div style="font-size:11px;color:var(--text-3);margin-top:6px;">ほか ${cov.unknowns.length - 12}語（本文上の自動ルビで即確認できます）</div>` : ''}
+          <div class="btn-row" style="margin-top:8px;">
+            <button class="btn-secondary" style="flex:1;padding:7px 10px;font-size:12px;" id="btnStarAllUnknown">★ 未知語 ${cov.unknowns.length}語をまとめて優先復習に登録</button>
+          </div>
+        ` : ''}
       </section>
-    `).join('');
+    `;
+
+    // Either 1-Sentence Focus Reader OR Full Passage Reader
+    let bodyHtml = '';
+    if (app.readingFocusMode && flatSents.length) {
+      const cur = flatSents[fIdx];
+      const isSp = app.speakingKey === cur.fullKey || app.speakingKey === `ck-${cur.fullKey}`;
+      bodyHtml = `
+        <section class="focus-reader-card ${isSp ? 'speaking' : ''}" id="sent-${cur.skey}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <span class="badge badge-primary">🎯 1文集中モード (${fIdx + 1} / ${flatSents.length}文)</span>
+            <span style="font-size:11px;color:var(--text-3);">${esc(cur.doc.label)}</span>
+          </div>
+          <div class="sent-en ${app.readingShowRuby ? 'ruby-on' : ''}" style="font-size:18px;">
+            ${tokenizeSentence(cur.s.en, { showRuby: app.readingShowRuby, showGrammar: true })}
+          </div>
+
+          <div class="btn-row" style="margin-top:12px;">
+            <button class="audio-btn" data-speak-sent="${esc(cur.s.en)}" data-skey="${cur.fullKey}">🔊 この1文を聞く</button>
+            <button class="audio-btn" data-speak-chunks="${esc(cur.s.chunks)}" data-skey="ck-${cur.fullKey}" title="チャンクの切れ目で間を置いて再生（Hijikata 2005）">⏸ チャンク間ポーズ朗読</button>
+          </div>
+
+          <div style="margin-top:12px;">
+            <div style="font-size:11px;font-weight:800;color:var(--text-3);margin-bottom:4px;">🧩 文法の壁を分解（チャンク構造）</div>
+            ${renderChunkChips(cur.s.chunks)}
+          </div>
+
+          <div class="sent-ja" style="margin-top:10px;padding:10px 12px;background:var(--surface-2);border-radius:10px;">
+            <strong>和訳：</strong>${esc(cur.s.ja)}
+          </div>
+          ${cur.s.note ? `<div class="sent-note" style="margin-top:8px;">💡 文法ポイント：${esc(cur.s.note)}</div>` : ''}
+
+          <div class="focus-nav">
+            <button class="btn-secondary" id="btnFocusPrev" ${fIdx === 0 ? 'disabled style="opacity:.4"' : ''}>← 前の文</button>
+            <span style="font-size:12px;font-weight:700;color:var(--text-2);">${fIdx + 1} / ${flatSents.length}</span>
+            <button class="btn-primary" style="width:auto;padding:9px 18px;font-size:13.5px;" id="btnFocusNext" ${fIdx >= flatSents.length - 1 ? 'disabled style="opacity:.4"' : ''}>次の文 →</button>
+          </div>
+        </section>
+      `;
+    } else {
+      bodyHtml = p.docs.map((doc, dIdx) => `
+        <section class="reading-doc">
+          <div class="doc-header">
+            <div class="doc-label">${esc(doc.label)}</div>
+            <div class="doc-meta">${esc(doc.meta)}</div>
+          </div>
+          ${doc.sentences.map((s, sIdx) => {
+            const skey = `${dIdx}-${sIdx}`;
+            const isEv = app.readingEvidence === skey;
+            const isSp = app.speakingKey === `r-${p.id}-${skey}` || app.speakingKey === `ck-r-${p.id}-${skey}`;
+            return `
+              <div class="sent-block ${isEv ? 'evidence-hit' : ''} ${isSp ? 'speaking' : ''}" id="sent-${skey}">
+                <div class="sent-en ${app.readingShowRuby ? 'ruby-on' : ''}">
+                  ${tokenizeSentence(s.en, { showRuby: app.readingShowRuby, showGrammar: app.readingShowSlash || app.readingShowNote })}
+                  <button class="icon-btn" style="height:24px;min-width:24px;padding:0 6px;font-size:11px;vertical-align:middle;margin-left:4px;"
+                    data-speak-sent="${esc(s.en)}" data-skey="r-${p.id}-${skey}" title="この1文を再生">🔊</button>
+                  ${app.readingShowSlash ? `
+                    <button class="icon-btn" style="height:24px;min-width:24px;padding:0 6px;font-size:10px;vertical-align:middle;margin-left:2px;"
+                      data-speak-chunks="${esc(s.chunks)}" data-skey="ck-r-${p.id}-${skey}" title="チャンク区切りポーズ再生">⏸</button>
+                  ` : ''}
+                </div>
+                ${app.readingShowSlash ? `
+                  ${renderChunkChips(s.chunks)}
+                  <div class="sent-ja">${esc(s.ja)}</div>
+                ` : ''}
+                ${app.readingShowNote && s.note ? `<div class="sent-note">💡 ${esc(s.note)}</div>` : ''}
+              </div>
+            `;
+          }).join('')}
+        </section>
+      `).join('');
+    }
 
     const answeredCount = Object.keys(rs.answers || {}).length;
     const correctNow = p.questions.reduce((acc, q, idx) => acc + ((rs.answers || {})[idx] === q.answer ? 1 : 0), 0);
@@ -1613,35 +2317,47 @@
     const r2 = computeNextSM2(rs, 2).label;
     const r3 = computeNextSM2(rs, 3).label;
     const r4 = computeNextSM2(rs, 4).label;
+    const curVoiceLbl = (VOICE_PRESETS[app.state.settings.voicePreset || 'standard'] || VOICE_PRESETS.standard).label;
 
     return `
       <div class="study-header">
         <button class="btn-secondary" id="btnCloseReading">← 一覧</button>
-        <div style="font-size:12px;font-weight:700;color:var(--text-2);">${esc(p.category)} ・ ${esc(p.level)}</div>
-        <button class="audio-btn" style="padding:6px 12px;font-size:12px;" data-speak-sent="${esc(fullAudio)}" data-skey="r-full-${p.id}">▶ 全文音声</button>
+        <div style="font-size:12px;font-weight:700;color:var(--text-2);">${esc(p.level)} ・ ${esc(p.category)}</div>
+        <button class="audio-btn" style="padding:6px 11px;font-size:12px;" id="btnPlayAssisted">▶ 音声同時読み</button>
       </div>
 
       <h2 style="margin:0 0 4px;font-size:18px;font-weight:800;">${esc(p.title)}</h2>
-      <div style="font-size:12px;color:var(--text-3);margin-bottom:10px;">点線のある単語（および全単語）をタップすると即辞書引きできます</div>
+      <div style="font-size:11.5px;color:var(--text-3);margin-bottom:10px;">
+        単語タップで即辞書引き ／ 現在の声質：<strong>${curVoiceLbl}</strong>
+      </div>
 
-      <div class="btn-row" style="margin-bottom:12px;">
-        <button class="chip ${app.readingShowSlash ? 'active' : ''}" id="btnToggleSlash">スラッシュ＆和訳</button>
-        <button class="chip ${app.readingShowNote ? 'active' : ''}" id="btnToggleNote">文法ポイント</button>
+      <div class="scaffold-bar" role="group" aria-label="読解補助レベル">
+        <button class="scaffold-pill ${activeScaffold === 'full' ? 'active' : ''}" data-scaffold="full">🛟 フル補助<br><span style="font-size:9.5px;font-weight:600;">ルビ+文法</span></button>
+        <button class="scaffold-pill ${activeScaffold === 'chunk' ? 'active' : ''}" data-scaffold="chunk">🧱 文法補助<br><span style="font-size:9.5px;font-weight:600;">チャンク色分</span></button>
+        <button class="scaffold-pill ${activeScaffold === 'focus' ? 'active' : ''}" data-scaffold="focus">🎯 1文集中<br><span style="font-size:9.5px;font-weight:600;">ステップ読解</span></button>
+        <button class="scaffold-pill ${activeScaffold === 'raw' ? 'active' : ''}" data-scaffold="raw">📖 本番素読み<br><span style="font-size:9.5px;font-weight:600;">補助なし</span></button>
+      </div>
+
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button class="chip ${app.readingShowRuby ? 'active' : ''}" id="btnToggleRuby">自動ルビ</button>
+        <button class="chip ${app.readingShowSlash ? 'active' : ''}" id="btnToggleSlash">チャンク＆和訳</button>
+        <button class="chip ${app.readingShowNote ? 'active' : ''}" id="btnToggleNote">文法解説</button>
         <button class="chip" id="btnCycleSpeed">速度 ${app.state.settings.speechRate}x</button>
         <button class="chip" id="btnStopAudio">■ 停止</button>
       </div>
 
-      ${docsHtml}
+      ${prelearnHtml}
+      ${bodyHtml}
 
       <div class="section-label">理解度チェック（${answeredCount}/${p.questions.length}問回答・${correctNow}問正解）</div>
       ${questionsHtml}
 
       <div class="panel">
         <div class="panel-header" style="margin-bottom:6px;">
-          <h3 class="panel-title">精読・シャドーイング SRS評価</h3>
+          <h3 class="panel-title">精読・音声同時読み SRS評価</h3>
           <button class="btn-secondary" style="padding:5px 10px;font-size:11px;" id="btnResetReadingQ">設問をリセット</button>
         </div>
-        <div style="font-size:12px;color:var(--text-3);margin-bottom:12px;">SM-2間隔反復アルゴリズムで次回の再読・音読スケジュールを記録します</div>
+        <div style="font-size:12px;color:var(--text-3);margin-bottom:12px;">次回の再読・シャドーイング予定を間隔反復アルゴリズムで記録します</div>
         <div class="srs-grid">
           <button class="srs-btn srs-again" data-rate-reading="1"><span>もう一度</span><span class="ivl">${r1}</span></button>
           <button class="srs-btn srs-hard"  data-rate-reading="2"><span>難しい</span><span class="ivl">${r2}</span></button>
@@ -2287,9 +3003,11 @@
           <li><strong>FSRS / DSRモデル (Ye et al., ACM KDD 2022)：</strong>記憶安定性S・難易度D・想起確率Rから最短復習間隔を算出。</li>
           <li><strong>ARTS 回答時間適応型シーケンシング (Mettler, Massey & Kellman, 2011/2016)：</strong>正誤に加え回答速度(RT)で記憶強度を判定し間隔を最適化。</li>
           <li><strong>高自信エラーの超修正効果 (Butterfield & Metcalfe, 2001/2006)：</strong>回答前の自信度申告により過信エラーを検出し修正定着を最大化。</li>
-          <li><strong>Four Strands 理論 (Paul Nation, 2007)：</strong>インプット・形式学習・産出(穴埋め/日→英)・流暢さ(自動化)の4本柱を均衡化。</li>
-          <li><strong>プロダクション効果 (MacLeod et al., 2010)：</strong>黙読より声に出す音読・発話が長期保持を有意に向上。</li>
-          <li><strong>交互学習・望ましい困難 (Kornell & Bjork, 2008)：</strong>複数領域の混合出題と忘却直前の想起が転移学習を加速。</li>
+          <li><strong>語彙カバー率95〜98%の法則 & 事前語彙学習 (Hu & Nation, 2000; Schmitt et al., 2011; Webb, 2009)：</strong>未知語を事前に減らしカバー率95%以上にすることで読解崩壊を防止。</li>
+          <li><strong>母語(L1)グロス・自動ルビ効果 (Yanagisawa, Webb & Uchihara, 2020; Abraham, 2008)：</strong>未習得語のみ即座に日本語注釈を添えることで作動記憶を守り読解と語彙習得を同時促進。</li>
+          <li><strong>チャンク間ポーズ読解 & 音声同時読み (Hijikata, 2005; Chang & Millett, 2015)：</strong>日本人学習者においてチャンク間の休止と音声同時聴取が構文統合と読解速度を有意に改善。</li>
+          <li><strong>就寝前の言語聴取と睡眠記憶定着 (Schreiner & Rasch, 2015; Mazza et al., 2016)：</strong>入眠直前の穏やかな既習語インプットが夜間NREM睡眠中の記憶再活性化を後押し。</li>
+          <li><strong>Four Strands / プロダクション効果 / 交互学習 (Nation, 2007; MacLeod et al., 2010; Kornell & Bjork, 2008)：</strong>4技能均衡・音読発話・混合出題で長期保持を最大化。</li>
         </ul>
       </section>
     `;
@@ -2452,6 +3170,16 @@
           </select>
         </div>
         <div class="setting-row">
+          <div><div class="setting-label">読み上げ声質・ASMR設定</div><div class="setting-sub">女性ハスキー囁き・寝る前プレイヤー切替</div></div>
+          <select class="select-sm" id="setVoicePreset">
+            ${Object.values(VOICE_PRESETS).map((vp) => `<option value="${vp.id}" ${(s.voicePreset || 'standard') === vp.id ? 'selected' : ''}>${vp.label}</option>`).join('')}
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-label">寝る前 ASMR リスニング</div><div class="setting-sub">スリープタイマー・囁き環境音・声質微調整</div></div>
+          <button class="btn-secondary" style="padding:7px 12px;font-size:12px;" id="btnOpenSleepFromSettings">🌙 開く</button>
+        </div>
+        <div class="setting-row">
           <div><div class="setting-label">1日の新規カード上限</div><div class="setting-sub">毎日新しく覚える枚数</div></div>
           <select class="select-sm" id="setNewLimit">
             ${[10, 20, 30, 50, 100].map((v) => `<option value="${v}" ${s.dailyNewLimit === v ? 'selected' : ''}>${v}枚</option>`).join('')}
@@ -2489,11 +3217,11 @@
     `;
   }
 
-  /* ======================== BOTTOM SHEETS (Dictionary / Add Card / Import / Restore) ======================== */
-  function openSheet(innerHtml) {
+  /* ======================== BOTTOM SHEETS (Sleep ASMR / Dictionary / Add Card / Import / Restore) ======================== */
+  function openSheet(innerHtml, extraClass = '') {
     $('#sheetRoot').innerHTML = `
       <div class="sheet-backdrop" id="sheetBackdrop">
-        <div class="sheet-panel">
+        <div class="sheet-panel ${extraClass}">
           <div class="sheet-handle"></div>
           ${innerHtml}
         </div>
@@ -2505,7 +3233,438 @@
   }
 
   function closeSheet() {
+    app.sleepPlayer.open = false;
     $('#sheetRoot').innerHTML = '';
+  }
+
+  /* ======================== BEDTIME ASMR WHISPER SLEEP PLAYER ======================== */
+  function buildSleepPlaylist(source) {
+    const src = source || app.state.settings.sleepSource || 'today';
+    const items = [];
+    const seen = new Set();
+    const pushItem = (word, en, ja, chunks = '') => {
+      const cleanEn = String(en || '').trim();
+      if (!cleanEn || cleanEn.length < 6 || seen.has(cleanEn)) return;
+      seen.add(cleanEn);
+      items.push({
+        word: word || 'Example',
+        en: cleanEn,
+        ja: String(ja || '').split('\n')[0].trim(),
+        chunks: chunks || ''
+      });
+    };
+
+    if (src === 'reading') {
+      for (const p of (app.bundle?.readingPassages || [])) {
+        for (const d of (p.docs || [])) {
+          for (const s of (d.sentences || [])) {
+            pushItem(`${p.level}・${p.title}`, s.en, s.ja, s.chunks);
+          }
+        }
+      }
+      return items.slice(0, 60);
+    }
+
+    if (src === 'today') {
+      const todayKey = todayStr();
+      const recentEvents = [...(app.state.reviewEvents || [])].reverse();
+      for (const ev of recentEvents) {
+        const d = new Date(ev.ts);
+        const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        if (k !== todayKey && items.length >= 12) break;
+        const c = app.cardMap.get(ev.cid);
+        if (c && c.audio) pushItem(c.front, c.audio, c.meaning);
+        if (items.length >= 40) break;
+      }
+    }
+
+    if (src === 'priority' || !items.length) {
+      for (const c of app.cards) {
+        const st = app.state.cardStates[c.id];
+        if (st && (st.starred || (st.lapses || 0) >= 1) && c.audio) {
+          pushItem(c.front, c.audio, c.meaning);
+          if (items.length >= 40) break;
+        }
+      }
+    }
+
+    // Fallback to gentle starter reading sentences + Band 1 examples so bedtime player ALWAYS has cozy content
+    if (items.length < 15) {
+      for (const p of (app.bundle?.readingPassages || []).slice(0, 4)) {
+        for (const d of (p.docs || [])) {
+          for (const s of (d.sentences || [])) {
+            pushItem(`${p.level}・${p.title}`, s.en, s.ja, s.chunks);
+          }
+        }
+      }
+      const b1 = cardsForDeck('band1').filter((c) => c.audio && c.audio.includes(' '));
+      for (let i = 0; i < b1.length && items.length < 40; i += 7) {
+        pushItem(b1[i].front, b1[i].audio, b1[i].meaning);
+      }
+    }
+    return items;
+  }
+
+  function formatSleepRemaining(ms) {
+    if (!ms || ms <= 0) return '連続再生';
+    const sec = Math.max(0, Math.ceil(ms / 1000));
+    const m = Math.floor(sec / 60);
+    const s = String(sec % 60).padStart(2, '0');
+    return `残り ${m}:${s}`;
+  }
+
+  function releaseWakeLock() {
+    if (app.sleepPlayer.wakeLock) {
+      try { app.sleepPlayer.wakeLock.release(); } catch (_) {}
+      app.sleepPlayer.wakeLock = null;
+    }
+  }
+
+  function stopSleepPlayback(silentToast = false) {
+    app.sleepPlayer.playing = false;
+    app.sleepPlayer.timerEndAt = 0;
+    if (app.sleepPlayer.timerIntervalId) {
+      clearInterval(app.sleepPlayer.timerIntervalId);
+      app.sleepPlayer.timerIntervalId = null;
+    }
+    stopSpeech(false);
+    asmrAudio.stop(1.1);
+    releaseWakeLock();
+    applyTheme();
+    if (app.sleepPlayer.open) updateSleepPlayerUI();
+    if (!silentToast) showToast('おやすみ再生を停止しました');
+  }
+
+  function getSleepFadeScale() {
+    if (!app.sleepPlayer.timerEndAt) return 1.0;
+    const rem = app.sleepPlayer.timerEndAt - Date.now();
+    if (rem <= 0) return 0;
+    if (rem < 20000) return Math.max(0.08, rem / 20000);
+    return 1.0;
+  }
+
+  function playSleepCurrentTrack() {
+    const sp = app.sleepPlayer;
+    if (!sp.playing || !sp.list.length) return;
+    if (sp.timerEndAt && Date.now() >= sp.timerEndAt) {
+      stopSleepPlayback(true);
+      showToast('🌙 スリープタイマー終了 — おやすみなさい');
+      return;
+    }
+
+    const item = sp.list[sp.idx % sp.list.length];
+    const mode = app.state.settings.sleepMode || 'en_repeat';
+    const scale = getSleepFadeScale();
+    if (sp.open) updateSleepPlayerUI();
+
+    const advance = () => {
+      if (!app.sleepPlayer.playing) return;
+      const expectSeq = app.speechSeqId;
+      setTimeout(() => {
+        if (!app.sleepPlayer.playing || app.speechSeqId !== expectSeq) return;
+        app.sleepPlayer.idx = (app.sleepPlayer.idx + 1) % app.sleepPlayer.list.length;
+        playSleepCurrentTrack();
+      }, 1350);
+    };
+
+    if (mode === 'en_chunk' && item.chunks) {
+      speakChunksWithPauses(item.chunks, `sleep-${sp.idx}`, advance, 650);
+    } else if (mode === 'en_ja_en' && item.ja) {
+      speakText(item.en, `sleep-${sp.idx}-1`, () => {
+        if (!app.sleepPlayer.playing) return;
+        const seq1 = app.speechSeqId;
+        setTimeout(() => {
+          if (!app.sleepPlayer.playing || app.speechSeqId !== seq1) return;
+          speakText(item.ja, `sleep-${sp.idx}-ja`, () => {
+            if (!app.sleepPlayer.playing) return;
+            const seq2 = app.speechSeqId;
+            setTimeout(() => {
+              if (!app.sleepPlayer.playing || app.speechSeqId !== seq2) return;
+              speakText(item.en, `sleep-${sp.idx}-2`, advance, { keepAmbience: true, volScale: getSleepFadeScale() });
+            }, 650);
+          }, { lang: 'ja-JP', keepAmbience: true, volScale: getSleepFadeScale() * 0.85, noSplit: true });
+        }, 700);
+      }, { keepAmbience: true, volScale: scale });
+    } else {
+      // en_repeat: calm English x2 with quiet breath pause in between
+      speakText(item.en, `sleep-${sp.idx}-a`, () => {
+        if (!app.sleepPlayer.playing) return;
+        const seq1 = app.speechSeqId;
+        setTimeout(() => {
+          if (!app.sleepPlayer.playing || app.speechSeqId !== seq1) return;
+          speakText(item.en, `sleep-${sp.idx}-b`, advance, { keepAmbience: true, volScale: getSleepFadeScale() });
+        }, 900);
+      }, { keepAmbience: true, volScale: scale });
+    }
+  }
+
+  function startSleepPlayback() {
+    const s = app.state.settings;
+    // Automatically switch from standard to husky ASMR when starting bedtime player if user hasn't picked a soft voice
+    if ((s.voicePreset || 'standard') === 'standard') {
+      s.voicePreset = 'asmr_husky';
+      scheduleSave(true);
+    }
+    if (!app.sleepPlayer.list.length) {
+      app.sleepPlayer.list = buildSleepPlaylist(s.sleepSource);
+      app.sleepPlayer.idx = 0;
+    }
+    if (!app.sleepPlayer.list.length) {
+      showToast('再生できる例文がありません');
+      return;
+    }
+
+    app.sleepPlayer.playing = true;
+    const min = Number(s.sleepTimerMin || 0);
+    app.sleepPlayer.timerEndAt = min > 0 ? Date.now() + min * MIN_MS : 0;
+    if (app.sleepPlayer.timerIntervalId) clearInterval(app.sleepPlayer.timerIntervalId);
+    app.sleepPlayer.timerIntervalId = setInterval(() => {
+      if (!app.sleepPlayer.playing) return;
+      if (app.sleepPlayer.timerEndAt) {
+        const rem = app.sleepPlayer.timerEndAt - Date.now();
+        if (rem <= 0) {
+          stopSleepPlayback(true);
+          showToast('🌙 スリープタイマー終了 — おやすみなさい');
+          return;
+        }
+        if (rem < 20000) {
+          asmrAudio.setVolume(Number(s.asmrAmbienceVol ?? 0.26) * Math.max(0.05, rem / 20000));
+        }
+      }
+      const badge = $('#sleepTimerLabel');
+      if (badge) badge.textContent = formatSleepRemaining(app.sleepPlayer.timerEndAt ? app.sleepPlayer.timerEndAt - Date.now() : 0);
+    }, 1000);
+
+    // Start continuous bedtime ASMR ambience
+    if ((s.asmrAmbience || 'breath') !== 'off') {
+      asmrAudio.start(s.asmrAmbience || 'breath', Number(s.asmrAmbienceVol ?? 0.26), false);
+    }
+    if (navigator.wakeLock && navigator.wakeLock.request) {
+      navigator.wakeLock.request('screen').then((wl) => { app.sleepPlayer.wakeLock = wl; }).catch(() => {});
+    }
+
+    applyTheme();
+    playSleepCurrentTrack();
+  }
+
+  function stepSleepTrack(delta) {
+    if (!app.sleepPlayer.list.length) return;
+    const len = app.sleepPlayer.list.length;
+    app.sleepPlayer.idx = (app.sleepPlayer.idx + delta + len) % len;
+    if (app.sleepPlayer.playing) {
+      playSleepCurrentTrack();
+    } else if (app.sleepPlayer.open) {
+      updateSleepPlayerUI();
+    }
+  }
+
+  function updateSleepPlayerUI() {
+    if (!app.sleepPlayer.open) return;
+    const sp = app.sleepPlayer;
+    const cur = sp.list[sp.idx] || { word: 'LexiDeck', en: 'Close your eyes and listen gently to the rhythm of English.', ja: '目を閉じて、英語の穏やかなリズムを聞き流しましょう。' };
+    if ($('#sleepWordTag')) $('#sleepWordTag').textContent = `${cur.word} (${sp.list.length ? sp.idx + 1 : 0}/${sp.list.length})`;
+    if ($('#sleepNowEn')) $('#sleepNowEn').textContent = cur.en;
+    if ($('#sleepNowJa')) $('#sleepNowJa').textContent = cur.ja;
+    if ($('#btnSleepToggle')) $('#btnSleepToggle').textContent = sp.playing ? '⏸' : '▶';
+    if ($('#sleepTimerLabel')) {
+      $('#sleepTimerLabel').textContent = sp.playing
+        ? formatSleepRemaining(sp.timerEndAt ? sp.timerEndAt - Date.now() : 0)
+        : (app.state.settings.sleepTimerMin ? `タイマー ${app.state.settings.sleepTimerMin}分` : '連続再生');
+    }
+  }
+
+  function openSleepPlayerSheet() {
+    const s = app.state.settings;
+    if (!app.sleepPlayer.list.length) {
+      app.sleepPlayer.list = buildSleepPlaylist(s.sleepSource);
+      app.sleepPlayer.idx = 0;
+    }
+    app.sleepPlayer.open = true;
+    const sp = app.sleepPlayer;
+    const cur = sp.list[sp.idx] || { word: 'LexiDeck', en: 'Every morning, I wake up and take a deep breath.', ja: '毎朝、私は目を覚まして深呼吸をします。' };
+    const enVoices = getEnglishVoices();
+    const activeVoice = pickVoice(s.accent || 'en-US', s.voicePreset || 'asmr_husky');
+
+    openSheet(`
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div>
+          <h3 style="margin:0;font-size:17px;font-weight:800;color:#F2D69B;">🌙 寝る前 ASMR リスニング</h3>
+          <div style="font-size:11px;color:#9C96B0;margin-top:2px;">女性ハスキー囁き調 × 睡眠記憶定着モード（全タブの例文再生にも反映）</div>
+        </div>
+        <button class="sleep-pill" id="btnCloseSleep">閉じる</button>
+      </div>
+
+      <div class="sleep-now-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#9C96B0;margin-bottom:6px;">
+          <span class="sleep-word-tag" id="sleepWordTag" style="margin:0;">${esc(cur.word)} (${sp.list.length ? sp.idx + 1 : 0}/${sp.list.length})</span>
+          <span id="sleepTimerLabel">${sp.playing ? formatSleepRemaining(sp.timerEndAt ? sp.timerEndAt - Date.now() : 0) : (s.sleepTimerMin ? `タイマー ${s.sleepTimerMin}分` : '連続再生')}</span>
+        </div>
+        <div class="sleep-en" id="sleepNowEn">${esc(cur.en)}</div>
+        <div class="sleep-ja" id="sleepNowJa">${esc(cur.ja)}</div>
+        <div class="sleep-controls">
+          <button class="sleep-ctrl-btn" id="btnSleepPrev" title="前の例文">⏮</button>
+          <button class="sleep-play-btn" id="btnSleepToggle" title="再生/停止">${sp.playing ? '⏸' : '▶'}</button>
+          <button class="sleep-ctrl-btn" id="btnSleepNext" title="次の例文">⏭</button>
+        </div>
+      </div>
+
+      <div class="sleep-sec-lbl">声質プリセット（カード・長文の読み上げにも連動）</div>
+      <div class="sleep-pill-row">
+        ${Object.values(VOICE_PRESETS).map((vp) => `
+          <button class="sleep-pill ${(s.voicePreset || 'standard') === vp.id ? 'active' : ''}" data-vpreset="${vp.id}">${vp.label}</button>
+        `).join('')}
+      </div>
+
+      <div class="sleep-sec-lbl">ASMR 囁き・入眠環境音（Web Audio リアルタイム生成）</div>
+      <div class="sleep-pill-row">
+        ${AMBIENCE_MODES.map((am) => `
+          <button class="sleep-pill ${(s.asmrAmbience || 'breath') === am.id ? 'active' : ''}" data-amb="${am.id}">${am.label}</button>
+        `).join('')}
+      </div>
+
+      <div class="sleep-sec-lbl">再生リスト &amp; パターン &amp; スリープタイマー</div>
+      <div class="sleep-pill-row">
+        ${[
+          ['today', '今日復習した文'],
+          ['priority', '★ 優先・苦手'],
+          ['reading', '超入門・長文'],
+          ['band1', '基礎例文']
+        ].map(([id, lbl]) => `<button class="sleep-pill ${(s.sleepSource || 'today') === id ? 'active' : ''}" data-ssrc="${id}">${lbl}</button>`).join('')}
+      </div>
+      <div class="sleep-pill-row" style="margin-top:6px;">
+        ${[
+          ['en_repeat', '英語×2回'],
+          ['en_ja_en', '英→日→英'],
+          ['en_chunk', 'チャンク間ポーズ']
+        ].map(([id, lbl]) => `<button class="sleep-pill ${(s.sleepMode || 'en_repeat') === id ? 'active' : ''}" data-slmode="${id}">${lbl}</button>`).join('')}
+      </div>
+      <div class="sleep-pill-row" style="margin-top:6px;">
+        ${[5, 10, 15, 30, 0].map((m) => `<button class="sleep-pill ${Number(s.sleepTimerMin ?? 15) === m ? 'active' : ''}" data-stimer="${m}">${m === 0 ? '連続' : `${m}分`}</button>`).join('')}
+      </div>
+
+      <div class="sleep-sec-lbl">ハスキー度・囁き声の微調整</div>
+      <div style="font-size:11px;color:#A8A3B8;">使用ボイス：${esc(activeVoice ? `${activeVoice.name} (${activeVoice.lang})` : '端末デフォルト音声')}</div>
+      <select class="sleep-select" id="sleepVoiceSelect">
+        <option value="" ${!s.voiceName ? 'selected' : ''}>✨ 自動選択（女性ハスキー最適ボイス優先）</option>
+        ${enVoices.map((v) => `<option value="${esc(v.name)}" ${s.voiceName === v.name ? 'selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`).join('')}
+      </select>
+
+      <div class="sleep-slider-row">
+        <span style="min-width:96px;">声の低さ(ハスキー)</span>
+        <input type="range" id="sleepPitchRange" min="0.65" max="1.15" step="0.02" value="${Number(s.voicePitch ?? 0.78)}" />
+        <span id="sleepPitchVal" style="min-width:34px;text-align:right;">${Number(s.voicePitch ?? 0.78).toFixed(2)}</span>
+      </div>
+      <div class="sleep-slider-row">
+        <span style="min-width:96px;">囁き声の音量</span>
+        <input type="range" id="sleepVolRange" min="0.20" max="1.00" step="0.04" value="${Number(s.voiceVolume ?? 0.56)}" />
+        <span id="sleepVolVal" style="min-width:34px;text-align:right;">${Math.round(Number(s.voiceVolume ?? 0.56) * 100)}%</span>
+      </div>
+      <div class="sleep-slider-row">
+        <span style="min-width:96px;">ASMR環境音量</span>
+        <input type="range" id="sleepAmbVolRange" min="0.05" max="0.60" step="0.03" value="${Number(s.asmrAmbienceVol ?? 0.26)}" />
+        <span id="sleepAmbVolVal" style="min-width:34px;text-align:right;">${Math.round(Number(s.asmrAmbienceVol ?? 0.26) * 100)}%</span>
+      </div>
+
+      <div class="btn-row" style="margin-top:12px;">
+        <button class="sleep-pill active" style="flex:1;padding:10px;text-align:center;" id="btnTestAsmrVoice">🎧 今の声質で例文を試し聞き</button>
+      </div>
+
+      <div class="sleep-tip-box">
+        <strong>💡 さらにリアルな女性ハスキー囁き声にする無料設定：</strong><br>
+        端末の「設定 → アクセシビリティ → 読み上げコンテンツ → 声 → 英語」で、<strong>Ava (プレミアム)</strong> / <strong>Zoe (プレミアム)</strong> / <strong>Serena (拡張)</strong> / <strong>Moira (拡張)</strong> を無料ダウンロードすると、ブラウザ標準音声が劇的に滑らかな低め女性ボイスに進化します。
+      </div>
+    `, 'sleep-sheet');
+
+    $('#btnCloseSleep').onclick = closeSheet;
+    $('#btnSleepToggle').onclick = () => {
+      if (app.sleepPlayer.playing) stopSleepPlayback();
+      else startSleepPlayback();
+    };
+    $('#btnSleepPrev').onclick = () => stepSleepTrack(-1);
+    $('#btnSleepNext').onclick = () => stepSleepTrack(1);
+
+    document.querySelectorAll('[data-vpreset]').forEach((el) => {
+      el.onclick = () => {
+        app.state.settings.voicePreset = el.dataset.vpreset;
+        applyTheme();
+        scheduleSave(true);
+        openSleepPlayerSheet();
+      };
+    });
+    document.querySelectorAll('[data-amb]').forEach((el) => {
+      el.onclick = () => {
+        app.state.settings.asmrAmbience = el.dataset.amb;
+        scheduleSave(true);
+        if (app.sleepPlayer.playing) {
+          if (el.dataset.amb === 'off') asmrAudio.stop(0.4);
+          else asmrAudio.start(el.dataset.amb, Number(app.state.settings.asmrAmbienceVol ?? 0.26), false);
+        }
+        openSleepPlayerSheet();
+      };
+    });
+    document.querySelectorAll('[data-ssrc]').forEach((el) => {
+      el.onclick = () => {
+        app.state.settings.sleepSource = el.dataset.ssrc;
+        app.sleepPlayer.list = buildSleepPlaylist(el.dataset.ssrc);
+        app.sleepPlayer.idx = 0;
+        scheduleSave(true);
+        if (app.sleepPlayer.playing) playSleepCurrentTrack();
+        openSleepPlayerSheet();
+      };
+    });
+    document.querySelectorAll('[data-slmode]').forEach((el) => {
+      el.onclick = () => {
+        app.state.settings.sleepMode = el.dataset.slmode;
+        scheduleSave(true);
+        openSleepPlayerSheet();
+      };
+    });
+    document.querySelectorAll('[data-stimer]').forEach((el) => {
+      el.onclick = () => {
+        const m = Number(el.dataset.stimer);
+        app.state.settings.sleepTimerMin = m;
+        if (app.sleepPlayer.playing) {
+          app.sleepPlayer.timerEndAt = m > 0 ? Date.now() + m * MIN_MS : 0;
+        }
+        scheduleSave(true);
+        openSleepPlayerSheet();
+      };
+    });
+    if ($('#sleepVoiceSelect')) {
+      $('#sleepVoiceSelect').onchange = (e) => {
+        app.state.settings.voiceName = e.target.value;
+        scheduleSave(true);
+      };
+    }
+    if ($('#sleepPitchRange')) {
+      $('#sleepPitchRange').oninput = (e) => {
+        app.state.settings.voicePitch = Number(e.target.value);
+        if ($('#sleepPitchVal')) $('#sleepPitchVal').textContent = Number(e.target.value).toFixed(2);
+        scheduleSave();
+      };
+    }
+    if ($('#sleepVolRange')) {
+      $('#sleepVolRange').oninput = (e) => {
+        app.state.settings.voiceVolume = Number(e.target.value);
+        if ($('#sleepVolVal')) $('#sleepVolVal').textContent = `${Math.round(Number(e.target.value) * 100)}%`;
+        scheduleSave();
+      };
+    }
+    if ($('#sleepAmbVolRange')) {
+      $('#sleepAmbVolRange').oninput = (e) => {
+        const v = Number(e.target.value);
+        app.state.settings.asmrAmbienceVol = v;
+        if ($('#sleepAmbVolVal')) $('#sleepAmbVolVal').textContent = `${Math.round(v * 100)}%`;
+        asmrAudio.setVolume(v);
+        scheduleSave();
+      };
+    }
+    if ($('#btnTestAsmrVoice')) {
+      $('#btnTestAsmrVoice').onclick = () => {
+        const sample = (app.sleepPlayer.list[app.sleepPlayer.idx]?.en) || 'Close your eyes, take a slow breath, and let each English phrase sink in gently.';
+        speakText(sample, 'asmr-test');
+      };
+    }
   }
 
   function openWordLookupSheet(rawWord) {
@@ -3014,6 +4173,9 @@
     }
 
     // Reading tab controls
+    if ($('#btnOpenSleepFromReading')) {
+      $('#btnOpenSleepFromReading').onclick = () => openSleepPlayerSheet();
+    }
     view.querySelectorAll('[data-rcat]').forEach((el) => {
       el.onclick = () => { app.readingCat = el.dataset.rcat; render(); };
     });
@@ -3024,6 +4186,15 @@
       el.onclick = () => {
         app.activeReadingId = el.dataset.openReading;
         app.readingEvidence = null;
+        app.readingFocusIdx = 0;
+        const p = (app.bundle?.readingPassages || []).find((x) => x.id === app.activeReadingId);
+        const cov = p ? analyzePassageVocab(p) : { coveragePct: 100 };
+        // Automatically open helpful scaffolding when passage coverage is below 95%
+        app.readingShowRuby = true;
+        app.readingShowSlash = true;
+        app.readingShowNote = true;
+        app.readingFocusMode = false;
+        app.readingPrelearnOpen = cov.coveragePct < 95;
         window.scrollTo({ top: 0, behavior: 'instant' });
         render();
       };
@@ -3031,11 +4202,96 @@
     if ($('#btnCloseReading')) {
       $('#btnCloseReading').onclick = () => { stopSpeech(); app.activeReadingId = null; render(); };
     }
+    view.querySelectorAll('[data-scaffold]').forEach((el) => {
+      el.onclick = () => {
+        const lv = el.dataset.scaffold;
+        if (lv === 'full') {
+          app.readingFocusMode = false;
+          app.readingShowRuby = true;
+          app.readingShowSlash = true;
+          app.readingShowNote = true;
+        } else if (lv === 'chunk') {
+          app.readingFocusMode = false;
+          app.readingShowRuby = false;
+          app.readingShowSlash = true;
+          app.readingShowNote = true;
+        } else if (lv === 'focus') {
+          app.readingFocusMode = true;
+          app.readingShowRuby = true;
+          app.readingShowSlash = true;
+          app.readingShowNote = true;
+        } else if (lv === 'raw') {
+          app.readingFocusMode = false;
+          app.readingShowRuby = false;
+          app.readingShowSlash = false;
+          app.readingShowNote = false;
+        }
+        render();
+      };
+    });
+    if ($('#btnToggleRuby')) {
+      $('#btnToggleRuby').onclick = () => { app.readingShowRuby = !app.readingShowRuby; render(); };
+    }
     if ($('#btnToggleSlash')) {
       $('#btnToggleSlash').onclick = () => { app.readingShowSlash = !app.readingShowSlash; render(); };
     }
     if ($('#btnToggleNote')) {
       $('#btnToggleNote').onclick = () => { app.readingShowNote = !app.readingShowNote; render(); };
+    }
+    if ($('#btnTogglePrelearn')) {
+      $('#btnTogglePrelearn').onclick = () => { app.readingPrelearnOpen = !app.readingPrelearnOpen; render(); };
+    }
+    view.querySelectorAll('[data-clear-word]').forEach((el) => {
+      el.onclick = () => {
+        app.readingClearedWords.add(el.dataset.clearWord);
+        showToast(`「${el.dataset.clearWord}」を既知語にしてルビを解除しました`);
+        render();
+      };
+    });
+    view.querySelectorAll('[data-star-word]').forEach((el) => {
+      el.onclick = () => {
+        toggleStarCard(el.dataset.starWord);
+        render();
+      };
+    });
+    if ($('#btnStarAllUnknown')) {
+      $('#btnStarAllUnknown').onclick = () => {
+        const p = (app.bundle?.readingPassages || []).find((x) => x.id === app.activeReadingId);
+        if (!p) return;
+        const cov = analyzePassageVocab(p);
+        let added = 0;
+        for (const u of cov.unknowns) {
+          const st = getCardState(u.card.id);
+          if (!st.starred) {
+            st.starred = true;
+            app.state.cardStates[u.card.id] = st;
+            added++;
+          }
+        }
+        scheduleSave(true);
+        showToast(added > 0 ? `未知語 ${added}語を★優先復習リストに登録しました` : '未知語はすべて登録済みです');
+        render();
+      };
+    }
+    if ($('#btnPlayAssisted')) {
+      $('#btnPlayAssisted').onclick = () => {
+        const p = (app.bundle?.readingPassages || []).find((x) => x.id === app.activeReadingId);
+        if (p) playReadingSequentially(p, app.readingFocusMode ? app.readingFocusIdx : 0);
+      };
+    }
+    if ($('#btnFocusPrev')) {
+      $('#btnFocusPrev').onclick = () => {
+        stopSpeech();
+        app.readingFocusIdx = Math.max(0, app.readingFocusIdx - 1);
+        render();
+      };
+    }
+    if ($('#btnFocusNext')) {
+      $('#btnFocusNext').onclick = () => {
+        stopSpeech();
+        app.readingFocusIdx++;
+        render();
+      };
     }
     if ($('#btnCycleSpeed')) {
       $('#btnCycleSpeed').onclick = () => {
@@ -3054,6 +4310,12 @@
     view.querySelectorAll('[data-speak-sent]').forEach((el) => {
       el.onclick = () => {
         speakText(el.dataset.speakSent, el.dataset.skey, () => render());
+        render();
+      };
+    });
+    view.querySelectorAll('[data-speak-chunks]').forEach((el) => {
+      el.onclick = () => {
+        speakChunksWithPauses(el.dataset.speakChunks, el.dataset.skey, () => render(), 560);
         render();
       };
     });
@@ -3077,6 +4339,7 @@
     });
     view.querySelectorAll('[data-show-evidence]').forEach((el) => {
       el.onclick = () => {
+        app.readingFocusMode = false;
         app.readingEvidence = el.dataset.showEvidence;
         render();
         const target = document.getElementById(`sent-${app.readingEvidence}`);
@@ -3204,6 +4467,18 @@
         render();
       };
     }
+    if ($('#setVoicePreset')) {
+      $('#setVoicePreset').onchange = (e) => {
+        app.state.settings.voicePreset = e.target.value;
+        applyTheme();
+        scheduleSave(true);
+        const lbl = (VOICE_PRESETS[e.target.value] || VOICE_PRESETS.standard).label;
+        showToast(`声質プリセット：${lbl}`);
+      };
+    }
+    if ($('#btnOpenSleepFromSettings')) {
+      $('#btnOpenSleepFromSettings').onclick = () => openSleepPlayerSheet();
+    }
     if ($('#setNewLimit')) {
       $('#setNewLimit').onchange = (e) => { app.state.settings.dailyNewLimit = Number(e.target.value); scheduleSave(true); showToast('設定を保存しました'); };
     }
@@ -3236,13 +4511,17 @@
   function bindShellEvents() {
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.onclick = () => {
-        stopSpeech();
+        stopSpeech(app.sleepPlayer.playing);
         app.tab = btn.dataset.tab;
         if (app.tab !== 'anki') { stopCardTimer(); app.study = null; }
         window.scrollTo({ top: 0, behavior: 'instant' });
         render();
       };
     });
+
+    if ($('#btnSleepAsmr')) {
+      $('#btnSleepAsmr').onclick = () => openSleepPlayerSheet();
+    }
 
     $('#btnTheme').onclick = () => {
       const isDark = document.documentElement.classList.contains('dark');
@@ -3257,6 +4536,14 @@
       scheduleSave(true);
       showToast(app.state.settings.accent === 'en-GB' ? '発音アクセント：イギリス英語 (UK)' : '発音アクセント：アメリカ英語 (US)');
     };
+
+    // Preload speech voices on browsers that populate getVoices() asynchronously
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.onvoiceschanged = () => {
+        if (app.sleepPlayer.open) openSleepPlayerSheet();
+      };
+    }
 
     // Keyboard shortcuts (for desktop/tablet external keyboard)
     window.addEventListener('keydown', (e) => {

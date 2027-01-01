@@ -1463,3 +1463,367 @@ button {
 }
 
 
+
+/* ======================== READING SCAFFOLDING (VOCAB & GRAMMAR WALL BREAKER) ======================== */
+.scaffold-bar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  background: var(--surface-2);
+  padding: 4px;
+  border-radius: 13px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+}
+
+.scaffold-pill {
+  padding: 8px 4px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--text-2);
+  text-align: center;
+  line-height: 1.25;
+  transition: all 0.14s ease;
+}
+
+.scaffold-pill.active {
+  background: var(--surface);
+  color: var(--primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.coverage-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 13px 14px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.coverage-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.prelearn-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  margin-top: 10px;
+}
+
+.prelearn-chip {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.prelearn-chip.cleared {
+  opacity: 0.55;
+  border-style: dashed;
+}
+
+.prelearn-word-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.prelearn-word {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prelearn-gloss {
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prelearn-mini-actions {
+  display: flex;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.mini-pill-btn {
+  padding: 3px 7px;
+  border-radius: 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
+
+.mini-pill-btn.active {
+  background: var(--good-soft);
+  border-color: var(--good);
+  color: var(--good);
+}
+
+/* Inline L1 Ruby Glossing */
+.sent-en.ruby-on {
+  line-height: 2.35;
+}
+
+ruby.has-ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+ruby.has-ruby rt {
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--primary);
+  letter-spacing: -0.02em;
+  user-select: none;
+}
+
+.gram-cue {
+  background: color-mix(in srgb, var(--hard) 18%, transparent);
+  border-bottom: 1.5px solid var(--hard);
+  border-radius: 4px;
+  padding: 0 2px;
+}
+
+/* Visual Color-Coded Syntactic Chunk Chips */
+.chunk-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.chunk-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.chunk-chip .ck-tag {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.chunk-chip.chunk-core {
+  background: color-mix(in srgb, var(--primary) 9%, var(--surface));
+  border-color: color-mix(in srgb, var(--primary) 30%, transparent);
+}
+.chunk-chip.chunk-core .ck-tag { background: var(--primary-soft); color: var(--primary); }
+
+.chunk-chip.chunk-link {
+  background: color-mix(in srgb, var(--hard) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--hard) 36%, transparent);
+}
+.chunk-chip.chunk-link .ck-tag { background: var(--hard-soft); color: var(--hard); }
+
+.chunk-chip.chunk-mod {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.chunk-chip.chunk-mod .ck-tag { background: var(--accent-soft); color: var(--accent); }
+
+/* 1-Sentence Focus Reader */
+.focus-reader-card {
+  background: var(--surface);
+  border: 1.5px solid color-mix(in srgb, var(--primary) 28%, var(--border));
+  border-radius: 18px;
+  padding: 18px 16px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-md);
+}
+
+.focus-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+/* ======================== BEDTIME ASMR WHISPER PLAYER ======================== */
+#btnSleepAsmr.asmr-on {
+  background: #231F3A;
+  color: #E7C98A;
+  border-color: #4C4278;
+}
+
+.sleep-sheet {
+  background: #14131D !important;
+  color: #ECE7DC !important;
+  border-top: 1px solid #2D2A42;
+  overflow-x: hidden;
+}
+
+.sleep-sheet .sheet-handle {
+  background: #433E63;
+}
+
+.sleep-now-card {
+  background: linear-gradient(155deg, #1E1C2E 0%, #171624 100%);
+  border: 1px solid #322E4D;
+  border-radius: 16px;
+  padding: 16px 15px;
+  margin: 10px 0 12px;
+  text-align: center;
+}
+
+.sleep-word-tag {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  color: #D8B472;
+  background: rgba(216, 180, 114, 0.14);
+  padding: 3px 9px;
+  border-radius: 999px;
+  margin-bottom: 8px;
+}
+
+.sleep-en {
+  font-family: var(--font-serif);
+  font-size: 17.5px;
+  line-height: 1.6;
+  color: #F4EFE4;
+  margin: 4px 0 8px;
+  min-height: 52px;
+}
+
+.sleep-ja {
+  font-size: 12.5px;
+  color: #A8A3B8;
+  line-height: 1.5;
+}
+
+.sleep-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.sleep-ctrl-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: #26233A;
+  color: #E5DFD3;
+  border: 1px solid #3B365A;
+  font-size: 16px;
+  display: grid;
+  place-items: center;
+}
+
+.sleep-play-btn {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #C79E59 0%, #9E7438 100%);
+  color: #14131D;
+  font-size: 22px;
+  font-weight: 900;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 6px 20px rgba(199, 158, 89, 0.32);
+}
+
+.sleep-sec-lbl {
+  font-size: 11px;
+  font-weight: 800;
+  color: #9C96B0;
+  letter-spacing: 0.04em;
+  margin: 12px 0 6px;
+}
+
+.sleep-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sleep-pill {
+  padding: 7px 11px;
+  border-radius: 999px;
+  background: #211F32;
+  color: #CBC5D8;
+  border: 1px solid #322E4B;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sleep-pill.active {
+  background: rgba(216, 180, 114, 0.2);
+  color: #F2D69B;
+  border-color: #C79E59;
+}
+
+.sleep-slider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: #CBC5D8;
+  margin-top: 8px;
+}
+
+.sleep-slider-row input[type="range"] {
+  flex: 1;
+  accent-color: #D8B472;
+}
+
+.sleep-select {
+  width: 100%;
+  background: #211F32;
+  color: #ECE7DC;
+  border: 1px solid #3B365A;
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  margin-top: 4px;
+}
+
+.sleep-tip-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid #2E2B44;
+  font-size: 11.5px;
+  color: #B4AEC4;
+  line-height: 1.55;
+}
